@@ -1,0 +1,376 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PetState {
+    Idle,
+    Walk,
+    Coding,
+    Thinking,
+    Celebrate,
+    Error,
+    Sleep,
+    Talk,
+}
+
+impl Default for PetState {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StateAnimation {
+    Spritesheet {
+        file: String,
+        #[serde(rename = "frameWidth")]
+        frame_width: u32,
+        #[serde(rename = "frameHeight")]
+        frame_height: u32,
+        frames: u32,
+        fps: u32,
+        #[serde(default = "default_true")]
+        loop_anim: bool,
+    },
+    Gif {
+        file: String,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetPersonality {
+    pub system_prompt: String,
+    #[serde(default)]
+    pub canned_responses: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    #[serde(default = "default_scale")]
+    pub default_scale: f32,
+    pub personality: PetPersonality,
+    pub states: HashMap<String, StateAnimation>,
+}
+
+fn default_scale() -> f32 {
+    2.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetSummary {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub builtin: bool,
+    pub base_dir: Option<String>,
+    pub manifest: PetManifest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleMatch {
+    pub process_name: String,
+    pub title_contains: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleAction {
+    pub state: PetState,
+    pub bubble_text: Option<String>,
+    pub sfx: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub is_coding_app: bool,
+    pub r#match: RuleMatch,
+    pub action: RuleAction,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    OpenaiCompatible,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfig {
+    pub enabled: bool,
+    pub provider: AiProvider,
+    pub base_url: String,
+    pub model: String,
+    pub max_requests_per_hour: u32,
+    pub proactive_cooldown_secs: u64,
+    pub custom_system_prompt: Option<String>,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: AiProvider::Ollama,
+            base_url: "http://localhost:11434".to_string(),
+            model: "llama3.2".to_string(),
+            max_requests_per_hour: 30,
+            proactive_cooldown_secs: 300,
+            custom_system_prompt: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SanityConfig {
+    pub break_interval_mins: u32,
+    pub break_reset_idle_mins: u32,
+    pub dnd_manual: bool,
+    pub auto_quiet_fullscreen: bool,
+    pub sound_enabled: bool,
+    pub sound_volume: f32,
+    pub agent_alerts_enabled: bool,
+}
+
+impl Default for SanityConfig {
+    fn default() -> Self {
+        Self {
+            break_interval_mins: 60,
+            break_reset_idle_mins: 5,
+            dnd_manual: false,
+            auto_quiet_fullscreen: true,
+            sound_enabled: true,
+            sound_volume: 0.45,
+            agent_alerts_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookConfig {
+    pub port: u16,
+    pub auth_token: Option<String>,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            port: 47890,
+            auth_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub onboarding_completed: bool,
+    pub active_pet_id: String,
+    pub pet_scale: f32,
+    pub overlay_visible: bool,
+    pub hotkey: String,
+    pub launch_at_login: bool,
+    pub rules: Vec<BindingRule>,
+    pub blacklist: Vec<String>,
+    pub ai: AiConfig,
+    pub sanity: SanityConfig,
+    pub webhook: WebhookConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            onboarding_completed: false,
+            active_pet_id: "vibe-cat-default".to_string(),
+            pet_scale: 2.0,
+            overlay_visible: true,
+            hotkey: "CommandOrControl+Shift+P".to_string(),
+            launch_at_login: false,
+            rules: default_binding_rules(),
+            blacklist: default_blacklist(),
+            ai: AiConfig::default(),
+            sanity: SanityConfig::default(),
+            webhook: WebhookConfig::default(),
+        }
+    }
+}
+
+pub fn default_binding_rules() -> Vec<BindingRule> {
+    vec![
+        BindingRule {
+            id: "rule-vscode".into(),
+            name: "VS Code".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "Code.exe".into(),
+                title_contains: None,
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 20,
+        },
+        BindingRule {
+            id: "rule-cursor".into(),
+            name: "Cursor".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "Cursor.exe".into(),
+                title_contains: None,
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 20,
+        },
+        BindingRule {
+            id: "rule-windsurf".into(),
+            name: "Windsurf".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "Windsurf.exe".into(),
+                title_contains: None,
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 20,
+        },
+        BindingRule {
+            id: "rule-terminal".into(),
+            name: "Windows Terminal".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "WindowsTerminal.exe".into(),
+                title_contains: None,
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 15,
+        },
+        BindingRule {
+            id: "rule-zed".into(),
+            name: "Zed Editor".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "zed.exe".into(),
+                title_contains: None,
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 18,
+        },
+    ]
+}
+
+pub fn default_blacklist() -> Vec<String> {
+    vec![
+        "1Password.exe".into(),
+        "KeePassXC.exe".into(),
+        "Bitwarden.exe".into(),
+        "InPrivate".into(),
+        "Incognito".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWindowInfo {
+    pub process_name: String,
+    pub window_title: String,
+    pub is_fullscreen: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAppInfo {
+    pub process_name: String,
+    pub window_title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookEventKind {
+    Thinking,
+    Done,
+    Error,
+    NeedsApproval,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookEventPayload {
+    pub source: String,
+    pub event: WebhookEventKind,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub ask_ai: bool,
+    pub custom_state: Option<PetState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetRuntimeStatus {
+    pub state: PetState,
+    pub bubble_text: Option<String>,
+    pub play_chime: bool,
+    pub chime_kind: Option<String>,
+    pub active_app: Option<String>,
+    pub dnd_active: bool,
+    pub coding_streak_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatResponse {
+    pub reply: String,
+    pub used_fallback: bool,
+    pub remaining_hourly_budget: u32,
+}

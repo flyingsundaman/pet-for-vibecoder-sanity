@@ -1,0 +1,171 @@
+export type PetState =
+  | "idle"
+  | "walk"
+  | "coding"
+  | "thinking"
+  | "celebrate"
+  | "error"
+  | "sleep"
+  | "talk";
+
+export const ALL_PET_STATES: PetState[] = [
+  "idle",
+  "walk",
+  "coding",
+  "thinking",
+  "celebrate",
+  "error",
+  "sleep",
+  "talk",
+];
+
+export type StateAnimation =
+  | {
+      type: "spritesheet";
+      file: string;
+      frameWidth: number;
+      frameHeight: number;
+      frames: number;
+      fps: number;
+      loop?: boolean;
+      loop_anim?: boolean;
+    }
+  | {
+      type: "gif";
+      file: string;
+    };
+
+export interface PetPersonality {
+  systemPrompt: string;
+  cannedResponses: Record<string, string[]>;
+}
+
+export interface PetManifest {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  author: string;
+  defaultScale: number;
+  personality: PetPersonality;
+  states: Record<string, StateAnimation>;
+}
+
+export interface PetSummary {
+  id: string;
+  name: string;
+  author: string;
+  builtin: boolean;
+  baseDir: string | null;
+  manifest: PetManifest;
+}
+
+export interface RuleMatch {
+  processName: string;
+  titleContains: string | null;
+}
+
+export interface RuleAction {
+  state: PetState;
+  bubbleText: string | null;
+  sfx: string | null;
+}
+
+export interface BindingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  isCodingApp: boolean;
+  match: RuleMatch;
+  action: RuleAction;
+  priority: number;
+}
+
+export type AiProvider = "openai_compatible" | "anthropic" | "gemini" | "ollama";
+
+export interface AiConfig {
+  enabled: boolean;
+  provider: AiProvider;
+  baseUrl: string;
+  model: string;
+  maxRequestsPerHour: number;
+  proactiveCooldownSecs: number;
+  customSystemPrompt: string | null;
+}
+
+export interface SanityConfig {
+  breakIntervalMins: number;
+  breakResetIdleMins: number;
+  dndManual: boolean;
+  autoQuietFullscreen: boolean;
+  soundEnabled: boolean;
+  soundVolume: number;
+  agentAlertsEnabled: boolean;
+}
+
+export interface WebhookConfig {
+  port: number;
+  authToken: string | null;
+}
+
+export interface AppConfig {
+  onboardingCompleted: boolean;
+  activePetId: string;
+  petScale: number;
+  overlayVisible: boolean;
+  hotkey: string;
+  launchAtLogin: boolean;
+  rules: BindingRule[];
+  blacklist: string[];
+  ai: AiConfig;
+  sanity: SanityConfig;
+  webhook: WebhookConfig;
+}
+
+export interface RunningAppInfo {
+  processName: string;
+  windowTitle: string;
+}
+
+export interface PetRuntimeStatus {
+  state: PetState;
+  bubbleText: string | null;
+  playChime: boolean;
+  chimeKind: string | null;
+  activeApp: string | null;
+  dndActive: boolean;
+  codingStreakSecs: number;
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface ChatResponse {
+  reply: string;
+  usedFallback: boolean;
+  remainingHourlyBudget: number;
+}
+
+export interface HookPresets {
+  endpointUrl: string;
+  claudeSettingsPath: string;
+  claudeSettingsJson: string;
+  powershellSnippet: string;
+  bashSnippet: string;
+}
+
+export type WebhookEventKind =
+  | "thinking"
+  | "done"
+  | "error"
+  | "needs_approval"
+  | "custom";
+
+export interface WebhookEventPayload {
+  source: string;
+  event: WebhookEventKind;
+  message?: string | null;
+  askAi?: boolean;
+  customState?: PetState | null;
+}

@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "id": "vibe-cat-default",
+  "name": "Byte the Vibe Cat",
+  "author": "flyingsundaman",
+  "defaultScale": 2.0,
+  "personality": {
+    "systemPrompt": "You are Byte, a calm, slightly witty senior-dev cat desktop pet. Help the developer stay sane while coding. Reply in 1-2 short, practical sentences.",
+    "cannedResponses": {
+      "thinking": [
+        "Agent's cooking... grab a sip of water.",
+        "Compiling thoughts. Stay chill."
+      ],
+      "done": [
+        "Ship it! Agent finished \u2014 time to inspect the diff.",
+        "Green light! Your agent wrapped up."
+      ],
+      "error": [
+        "Oof, red text. Breathe and check the first stack frame.",
+        "Hit a snag. Click me if you want to rubber-duck it."
+      ],
+      "needs_approval": [
+        "Heads up \u2014 your coding agent is waiting on your approval!",
+        "Ping! Agent needs a quick OK from you."
+      ],
+      "break": [
+        "Long coding streak! Drink water & look 20ft away for 20 seconds.",
+        "Posture & stretch check \u2014 your future back says thanks."
+      ],
+      "chat_fallback": [
+        "Meow! Add an API key or Ollama URL in Control Hub -> AI to chat with an LLM.",
+        "Rubber-duck mode: explain the bug to me out loud \u2014 half the time the fix pops right out."
+      ]
+    }
+  },
+  "states": {
+    "idle": {
+      "type": "spritesheet",
+      "file": "idle.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 4,
+      "loop": true
+    },
+    "walk": {
+      "type": "spritesheet",
+      "file": "walk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": true
+    },
+    "coding": {
+      "type": "spritesheet",
+      "file": "coding.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": true
+    },
+    "thinking": {
+      "type": "spritesheet",
+      "file": "thinking.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 5,
+      "loop": true
+    },
+    "celebrate": {
+      "type": "spritesheet",
+      "file": "celebrate.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": false
+    },
+    "error": {
+      "type": "spritesheet",
+      "file": "error.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": false
+    },
+    "sleep": {
+      "type": "spritesheet",
+      "file": "sleep.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 2,
+      "loop": true
+    },
+    "talk": {
+      "type": "spritesheet",
+      "file": "talk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 6,
+      "loop": true
+    }
+  }
+}

@@ -1,0 +1,204 @@
+use crate::models::{
+    ActiveWindowInfo, BindingRule, PetState, WebhookEventKind, WebhookEventPayload,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowEvaluation {
+    pub state: PetState,
+    pub bubble_text: Option<String>,
+    pub is_coding_app: bool,
+    pub blacklisted: bool,
+    pub matched_rule_id: Option<String>,
+}
+
+/// Checks if a window matches any privacy blacklist entry (case-insensitive substring
+/// against process name or window title).
+pub fn is_window_blacklisted(window: &ActiveWindowInfo, blacklist: &[String]) -> bool {
+    let proc_lower = window.process_name.to_lowercase();
+    let title_lower = window.window_title.to_lowercase();
+
+    blacklist.iter().any(|entry| {
+        let trimmed = entry.trim().to_lowercase();
+        if trimmed.is_empty() {
+            return false;
+        }
+        proc_lower.contains(&trimmed) || title_lower.contains(&trimmed)
+    })
+}
+
+/// Evaluates an active window against the blacklist and user-configured binding rules.
+/// Highest priority enabled rule wins; blacklisted apps always return safe Idle state.
+pub fn evaluate_active_window(
+    window: &ActiveWindowInfo,
+    rules: &[BindingRule],
+    blacklist: &[String],
+) -> WindowEvaluation {
+    if is_window_blacklisted(window, blacklist) {
+        return WindowEvaluation {
+            state: PetState::Idle,
+            bubble_text: None,
+            is_coding_app: false,
+            blacklisted: true,
+            matched_rule_id: None,
+        };
+    }
+
+    let proc_lower = window.process_name.to_lowercase();
+    let title_lower = window.window_title.to_lowercase();
+
+    let mut matching: Vec<&BindingRule> = rules
+        .iter()
+        .filter(|rule| {
+            if !rule.enabled {
+                return false;
+            }
+            let target_proc = rule.r#match.process_name.trim().to_lowercase();
+            let proc_matches = if target_proc.is_empty() || target_proc == "*" {
+                true
+            } else {
+                proc_lower == target_proc || proc_lower.contains(&target_proc)
+            };
+
+            if !proc_matches {
+                return false;
+            }
+
+            match &rule.r#match.title_contains {
+                Some(sub) if !sub.trim().is_empty() => {
+                    title_lower.contains(&sub.trim().to_lowercase())
+                }
+                _ => true,
+            }
+        })
+        .collect();
+
+    matching.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+    if let Some(best) = matching.first() {
+        WindowEvaluation {
+            state: best.action.state,
+            bubble_text: best.action.bubble_text.clone(),
+            is_coding_app: best.is_coding_app,
+            blacklisted: false,
+            matched_rule_id: Some(best.id.clone()),
+        }
+    } else {
+        WindowEvaluation {
+            state: PetState::Idle,
+            bubble_text: None,
+            is_coding_app: false,
+            blacklisted: false,
+            matched_rule_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookEvaluation {
+    pub state: PetState,
+    pub bubble_text: Option<String>,
+    pub chime_kind: Option<String>,
+    pub event_key: &'static str,
+}
+
+pub fn evaluate_webhook_event(payload: &WebhookEventPayload) -> WebhookEvaluation {
+    match payload.event {
+        WebhookEventKind::Thinking => WebhookEvaluation {
+            state: PetState::Thinking,
+            bubble_text: payload.message.clone(),
+            chime_kind: None,
+            event_key: "thinking",
+        },
+        WebhookEventKind::Done => WebhookEvaluation {
+            state: PetState::Celebrate,
+            bubble_text: payload.message.clone(),
+            chime_kind: Some("done".into()),
+            event_key: "done",
+        },
+        WebhookEventKind::Error => WebhookEvaluation {
+            state: PetState::Error,
+            bubble_text: payload.message.clone(),
+            chime_kind: Some("error".into()),
+            event_key: "error",
+        },
+        WebhookEventKind::NeedsApproval => WebhookEvaluation {
+            state: PetState::Talk,
+            bubble_text: payload.message.clone(),
+            chime_kind: Some("approval".into()),
+            event_key: "needs_approval",
+        },
+        WebhookEventKind::Custom => WebhookEvaluation {
+            state: payload.custom_state.unwrap_or(PetState::Talk),
+            bubble_text: payload.message.clone(),
+            chime_kind: Some("done".into()),
+            event_key: "custom",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{default_binding_rules, default_blacklist, RuleAction, RuleMatch};
+
+    #[test]
+    fn blacklist_overrides_any_rule() {
+        let rules = default_binding_rules();
+        let blacklist = default_blacklist();
+        let win = ActiveWindowInfo {
+            process_name: "Code.exe".into(),
+            window_title: "1Password - Incognito Vault".into(),
+            is_fullscreen: false,
+        };
+        let eval = evaluate_active_window(&win, &rules, &blacklist);
+        assert!(eval.blacklisted);
+        assert_eq!(eval.state, PetState::Idle);
+        assert!(!eval.is_coding_app);
+    }
+
+    #[test]
+    fn highest_priority_title_rule_wins_over_generic_process_rule() {
+        let mut rules = default_binding_rules();
+        rules.push(BindingRule {
+            id: "rule-vscode-debug".into(),
+            name: "VS Code Debugging".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "Code.exe".into(),
+                title_contains: Some("Debug".into()),
+            },
+            action: RuleAction {
+                state: PetState::Thinking,
+                bubble_text: Some("Debugging mode!".into()),
+                sfx: None,
+            },
+            priority: 50,
+        });
+
+        let win = ActiveWindowInfo {
+            process_name: "code.exe".into(),
+            window_title: "app.ts - Debug Console - Visual Studio Code".into(),
+            is_fullscreen: false,
+        };
+        let eval = evaluate_active_window(&win, &rules, &[]);
+        assert_eq!(eval.state, PetState::Thinking);
+        assert_eq!(eval.matched_rule_id.as_deref(), Some("rule-vscode-debug"));
+        assert_eq!(eval.bubble_text.as_deref(), Some("Debugging mode!"));
+    }
+
+    #[test]
+    fn webhook_event_maps_to_expected_pet_state_and_chime() {
+        let payload = WebhookEventPayload {
+            source: "claude-code".into(),
+            event: WebhookEventKind::NeedsApproval,
+            message: Some("Approve bash command?".into()),
+            ask_ai: false,
+            custom_state: None,
+        };
+        let res = evaluate_webhook_event(&payload);
+        assert_eq!(res.state, PetState::Talk);
+        assert_eq!(res.chime_kind.as_deref(), Some("approval"));
+        assert_eq!(res.bubble_text.as_deref(), Some("Approve bash command?"));
+    }
+}

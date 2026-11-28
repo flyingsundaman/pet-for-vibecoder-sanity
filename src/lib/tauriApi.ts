@@ -1,0 +1,267 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AiProvider,
+  AppConfig,
+  ChatMessage,
+  ChatResponse,
+  HookPresets,
+  PetManifest,
+  PetRuntimeStatus,
+  PetState,
+  PetSummary,
+  RunningAppInfo,
+  WebhookEventPayload,
+} from "../types";
+
+export const isTauriRuntime = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+const BROWSER_DEFAULT_CONFIG: AppConfig = {
+  onboardingCompleted: false,
+  activePetId: "vibe-cat-default",
+  petScale: 2.0,
+  overlayVisible: true,
+  hotkey: "CommandOrControl+Shift+P",
+  launchAtLogin: false,
+  rules: [
+    {
+      id: "rule-vscode",
+      name: "VS Code",
+      enabled: true,
+      isCodingApp: true,
+      match: { processName: "Code.exe", titleContains: null },
+      action: { state: "coding", bubbleText: null, sfx: null },
+      priority: 20,
+    },
+    {
+      id: "rule-cursor",
+      name: "Cursor",
+      enabled: true,
+      isCodingApp: true,
+      match: { processName: "Cursor.exe", titleContains: null },
+      action: { state: "coding", bubbleText: null, sfx: null },
+      priority: 20,
+    },
+    {
+      id: "rule-terminal",
+      name: "Windows Terminal",
+      enabled: true,
+      isCodingApp: true,
+      match: { processName: "WindowsTerminal.exe", titleContains: null },
+      action: { state: "coding", bubbleText: null, sfx: null },
+      priority: 15,
+    },
+  ],
+  blacklist: ["1Password.exe", "KeePassXC.exe", "Bitwarden.exe", "Incognito"],
+  ai: {
+    enabled: false,
+    provider: "ollama",
+    baseUrl: "http://localhost:11434",
+    model: "llama3.2",
+    maxRequestsPerHour: 30,
+    proactiveCooldownSecs: 300,
+    customSystemPrompt: null,
+  },
+  sanity: {
+    breakIntervalMins: 60,
+    breakResetIdleMins: 5,
+    dndManual: false,
+    autoQuietFullscreen: true,
+    soundEnabled: true,
+    soundVolume: 0.45,
+    agentAlertsEnabled: true,
+  },
+  webhook: {
+    port: 47890,
+    authToken: null,
+  },
+};
+
+const BROWSER_BUILTIN_PET: PetSummary = {
+  id: "vibe-cat-default",
+  name: "Byte the Vibe Cat",
+  author: "flyingsundaman",
+  builtin: true,
+  baseDir: null,
+  manifest: {
+    schemaVersion: 1,
+    id: "vibe-cat-default",
+    name: "Byte the Vibe Cat",
+    author: "flyingsundaman",
+    defaultScale: 2.0,
+    personality: {
+      systemPrompt:
+        "You are Byte, a calm, witty senior-dev cat desktop pet. Reply in 1-2 short sentences.",
+      cannedResponses: {
+        done: ["Ship it! Agent wrapped up."],
+        error: ["Oof, red text. Breathe & check the stack trace."],
+        break: ["Drink water & look 20ft away for 20s!"],
+        chat_fallback: ["Configure Ollama or an API key in Control Hub -> AI to chat!"],
+      },
+    },
+    states: {
+      idle: { type: "spritesheet", file: "idle.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 4, loop: true },
+      walk: { type: "spritesheet", file: "walk.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 7, loop: true },
+      coding: { type: "spritesheet", file: "coding.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 8, loop: true },
+      thinking: { type: "spritesheet", file: "thinking.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 5, loop: true },
+      celebrate: { type: "spritesheet", file: "celebrate.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 8, loop: false },
+      error: { type: "spritesheet", file: "error.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 7, loop: false },
+      sleep: { type: "spritesheet", file: "sleep.png", frameWidth: 64, frameHeight: 64, frames: 2, fps: 2, loop: true },
+      talk: { type: "spritesheet", file: "talk.png", frameWidth: 64, frameHeight: 64, frames: 2, fps: 6, loop: true },
+    },
+  },
+};
+
+export const api = {
+  async getConfig(): Promise<AppConfig> {
+    if (!isTauriRuntime()) return structuredClone(BROWSER_DEFAULT_CONFIG);
+    return invoke<AppConfig>("get_config");
+  },
+
+  async saveConfig(newConfig: AppConfig): Promise<AppConfig> {
+    if (!isTauriRuntime()) return newConfig;
+    return invoke<AppConfig>("save_app_config", { newConfig });
+  },
+
+  async getRuntimeStatus(): Promise<PetRuntimeStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        state: "idle",
+        bubbleText: "Preview mode active!",
+        playChime: false,
+        chimeKind: null,
+        activeApp: "Code.exe",
+        dndActive: false,
+        codingStreakSecs: 420,
+      };
+    }
+    return invoke<PetRuntimeStatus>("get_runtime_status");
+  },
+
+  async listRunningApps(): Promise<RunningAppInfo[]> {
+    if (!isTauriRuntime()) {
+      return [
+        { processName: "Code.exe", windowTitle: "pet-for-vibecoder-sanity — Visual Studio Code" },
+        { processName: "Cursor.exe", windowTitle: "Cursor IDE" },
+        { processName: "WindowsTerminal.exe", windowTitle: "PowerShell 7" },
+      ];
+    }
+    return invoke<RunningAppInfo[]>("list_running_apps");
+  },
+
+  async listPets(): Promise<PetSummary[]> {
+    if (!isTauriRuntime()) return [structuredClone(BROWSER_BUILTIN_PET)];
+    return invoke<PetSummary[]>("list_pets");
+  },
+
+  async importPetpack(zipPath: string): Promise<PetSummary> {
+    return invoke<PetSummary>("import_petpack_file", { zipPath });
+  },
+
+  async exportPetpack(petId: string, destZip: string): Promise<string> {
+    return invoke<string>("export_petpack_file", { petId, destZip });
+  },
+
+  async saveCustomPet(manifest: PetManifest): Promise<PetSummary> {
+    return invoke<PetSummary>("save_custom_pet", { manifest });
+  },
+
+  async uploadPetStateAsset(petId: string, filename: string, dataBase64: string): Promise<string> {
+    return invoke<string>("upload_pet_state_asset", { petId, filename, dataBase64 });
+  },
+
+  async readPetAsset(petId: string, filename: string): Promise<string> {
+    if (petId === "vibe-cat-default") {
+      return `/default-pet/${filename}`;
+    }
+    if (!isTauriRuntime()) {
+      return `/default-pet/${filename}`;
+    }
+    return invoke<string>("read_pet_asset", { petId, filename });
+  },
+
+  async setAiApiKey(provider: AiProvider, apiKey: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("set_ai_api_key", { provider, apiKey });
+  },
+
+  async hasAiApiKey(provider: AiProvider): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("has_ai_api_key", { provider });
+  },
+
+  async testAiConnection(): Promise<string> {
+    if (!isTauriRuntime()) return "Connected! (Browser preview)";
+    return invoke<string>("test_ai_connection");
+  },
+
+  async chatWithPet(history: ChatMessage[]): Promise<ChatResponse> {
+    if (!isTauriRuntime()) {
+      return {
+        reply: "Rubber-duck preview: walk me through the bug line by line!",
+        usedFallback: true,
+        remainingHourlyBudget: 30,
+      };
+    }
+    return invoke<ChatResponse>("chat_with_pet", { history });
+  },
+
+  async getHookPresets(): Promise<HookPresets> {
+    if (!isTauriRuntime()) {
+      return {
+        endpointUrl: "http://127.0.0.1:47890/event",
+        claudeSettingsPath: "~/.claude/settings.json",
+        claudeSettingsJson: JSON.stringify({ hooks: { Stop: [] } }, null, 2),
+        powershellSnippet: "pet-notify done 'Tests passed!'",
+        bashSnippet: "pet-notify done 'Tests passed!'",
+      };
+    }
+    return invoke<HookPresets>("get_hook_presets");
+  },
+
+  async installClaudeHooks(): Promise<string> {
+    if (!isTauriRuntime()) return "~/.claude/settings.json (preview)";
+    return invoke<string>("install_claude_hooks");
+  },
+
+  async triggerTestWebhook(payload: WebhookEventPayload): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("trigger_test_webhook", { payload });
+  },
+
+  async triggerManualState(petState: PetState, bubbleText?: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("trigger_manual_state", { petState, bubbleText: bubbleText ?? null });
+  },
+
+  async resetCodingStreak(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("reset_coding_streak");
+  },
+
+  async openHubWindow(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("open_hub_window");
+  },
+
+  async onStatusChanged(cb: (status: PetRuntimeStatus) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PetRuntimeStatus>("pet-status-changed", (e) => cb(e.payload));
+  },
+
+  async onConfigUpdated(cb: (cfg: AppConfig) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<AppConfig>("config-updated", (e) => cb(e.payload));
+  },
+
+  async onPetsUpdated(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen("pets-updated", () => cb());
+  },
+
+  async onSummonQuickChat(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen("summon-quick-chat", () => cb());
+  },
+};

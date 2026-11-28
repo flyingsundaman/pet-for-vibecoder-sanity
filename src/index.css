@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Space Grotesk", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, monospace;
+  --color-ink-950: #0e1017;
+  --color-ink-900: #151822;
+  --color-ink-850: #1c202e;
+  --color-ink-800: #252a3b;
+  --color-ink-700: #333950;
+  --color-mint-400: #7be495;
+  --color-mint-500: #4fd180;
+  --color-amber-400: #f6c967;
+  --color-coral-400: #f46b7d;
+  --color-cyan-400: #6ee2f5;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Transparent body for the pet overlay window */
+body.overlay-mode {
+  background: transparent !important;
+  overflow: hidden;
+  user-select: none;
+}
+
+body.hub-mode {
+  background: #0e1017;
+  color: #e6ebf5;
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Subtle custom scrollbars for Control Hub */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #151822;
+}
+::-webkit-scrollbar-thumb {
+  background: #333950;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #464e6d;
+}

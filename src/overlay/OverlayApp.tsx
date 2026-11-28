@@ -1,0 +1,276 @@
+import { useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  MessageSquare,
+  Moon,
+  Send,
+  Settings,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { playGentleChime } from "../lib/sound";
+import { api, isTauriRuntime } from "../lib/tauriApi";
+import type {
+  AppConfig,
+  ChatMessage,
+  PetRuntimeStatus,
+  PetSummary,
+} from "../types";
+import { SpriteCanvas } from "./SpriteCanvas";
+
+export function OverlayApp() {
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [pets, setPets] = useState<PetSummary[]>([]);
+  const [status, setStatus] = useState<PetRuntimeStatus>({
+    state: "idle",
+    bubbleText: null,
+    playChime: false,
+    chimeKind: null,
+    activeApp: null,
+    dndActive: false,
+    codingStreakSecs: 0,
+  });
+
+  const [bubbleVisible, setBubbleVisible] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [input, setInput] = useState("");
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [sending, setSending] = useState(false);
+  const dismissTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    document.body.classList.add("overlay-mode");
+    document.body.classList.remove("hub-mode");
+
+    let unlistenStatus: (() => void) | undefined;
+    let unlistenCfg: (() => void) | undefined;
+    let unlistenPets: (() => void) | undefined;
+    let unlistenSummon: (() => void) | undefined;
+
+    Promise.all([
+      api.getConfig(),
+      api.listPets(),
+      api.getRuntimeStatus(),
+    ]).then(([cfg, petList, rt]) => {
+      setConfig(cfg);
+      setPets(petList);
+      setStatus(rt);
+      if (rt.bubbleText) setBubbleVisible(true);
+    });
+
+    api.onStatusChanged((next) => {
+      setStatus(next);
+      if (next.bubbleText) {
+        setBubbleVisible(true);
+        if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
+        dismissTimer.current = window.setTimeout(() => {
+          setBubbleVisible(false);
+        }, 9000);
+      }
+      if (next.playChime) {
+        api.getConfig().then((c) => {
+          if (c.sanity.soundEnabled) {
+            playGentleChime(next.chimeKind, c.sanity.soundVolume);
+          }
+        });
+      }
+    }).then((fn) => (unlistenStatus = fn));
+
+    api.onConfigUpdated((cfg) => setConfig(cfg)).then((fn) => (unlistenCfg = fn));
+    api.onPetsUpdated(() => {
+      api.listPets().then(setPets);
+    }).then((fn) => (unlistenPets = fn));
+
+    api.onSummonQuickChat(() => {
+      setChatOpen(true);
+      setMenuOpen(false);
+    }).then((fn) => (unlistenSummon = fn));
+
+    return () => {
+      if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
+      unlistenStatus?.();
+      unlistenCfg?.();
+      unlistenPets?.();
+      unlistenSummon?.();
+    };
+  }, []);
+
+  const activePet =
+    pets.find((p) => p.id === config?.activePetId) ?? pets[0] ?? null;
+
+  const handleDragStart = (e: React.MouseEvent) => {
+    if (e.button !== 0 || !isTauriRuntime()) return;
+    getCurrentWindow().startDragging().catch(() => {});
+  };
+
+  const handleToggleDnd = async () => {
+    if (!config) return;
+    const next: AppConfig = {
+      ...config,
+      sanity: { ...config.sanity, dndManual: !config.sanity.dndManual },
+    };
+    const saved = await api.saveConfig(next);
+    setConfig(saved);
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text || sending) return;
+    const nextHistory: ChatMessage[] = [
+      ...chatHistory,
+      { role: "user", content: text },
+    ];
+    setChatHistory(nextHistory);
+    setInput("");
+    setSending(true);
+    try {
+      const res = await api.chatWithPet(nextHistory);
+      setChatHistory((prev) => [
+        ...prev,
+        { role: "assistant", content: res.reply },
+      ]);
+      setStatus((prev) => ({
+        ...prev,
+        state: "talk",
+        bubbleText: res.reply,
+      }));
+      setBubbleVisible(true);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handlePatPet = () => {
+    api.triggerManualState("celebrate", "Purr... keep shipping, you got this!");
+    setBubbleVisible(true);
+    setMenuOpen(false);
+  };
+
+  if (!activePet || !config) {
+    return null;
+  }
+
+  return (
+    <div className="relative flex h-full w-full flex-col items-center justify-end p-3 select-none">
+      {/* Speech Bubble or Inline Quick Chat */}
+      {chatOpen ? (
+        <div className="mb-2 w-full max-w-[290px] rounded-2xl border border-[#333950] bg-[#151822]/95 p-3 text-[#e6ebf5] shadow-2xl backdrop-blur-md">
+          <div className="mb-2 flex items-center justify-between text-xs text-[#9aa3ba]">
+            <span className="flex items-center gap-1.5 font-mono text-[#7be495]">
+              <Sparkles className="h-3.5 w-3.5" />
+              {activePet.name}
+            </span>
+            <button
+              onClick={() => setChatOpen(false)}
+              className="rounded-md p-1 hover:bg-[#252a3b]"
+              aria-label="Close chat"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {status.bubbleText && (
+            <p className="mb-2 max-h-24 overflow-y-auto rounded-lg bg-[#1c202e] p-2 text-xs leading-relaxed text-[#dce3f2]">
+              {status.bubbleText}
+            </p>
+          )}
+          <form onSubmit={handleSendChat} className="flex items-center gap-1.5">
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Rubber-duck a bug..."
+              autoFocus
+              className="w-full rounded-lg border border-[#333950] bg-[#0e1017] px-2.5 py-1.5 text-xs text-white placeholder-[#68718a] focus:border-[#7be495] focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={sending}
+              className="rounded-lg bg-[#4fd180] p-1.5 text-[#0e1017] transition hover:bg-[#7be495] disabled:opacity-50"
+              aria-label="Send message"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          </form>
+        </div>
+      ) : (
+        bubbleVisible &&
+        status.bubbleText && (
+          <div
+            onClick={() => setBubbleVisible(false)}
+            title="Click to dismiss"
+            className="mb-2 max-w-[270px] cursor-pointer rounded-2xl rounded-bl-sm border border-[#333950] bg-[#151822]/95 px-3 py-2 text-xs leading-relaxed text-[#e6ebf5] shadow-xl backdrop-blur-md transition hover:border-[#7be495]/60"
+          >
+            {status.bubbleText}
+          </div>
+        )
+      )}
+
+      {/* Quick Action Strip (shown on hover / right-click) */}
+      {menuOpen && (
+        <div className="mb-1.5 flex items-center gap-1 rounded-full border border-[#333950] bg-[#151822]/95 px-2 py-1 shadow-xl backdrop-blur-md">
+          <button
+            onClick={() => {
+              setChatOpen((v) => !v);
+              setMenuOpen(false);
+            }}
+            className="rounded-full p-1.5 text-[#7be495] transition hover:bg-[#252a3b]"
+            title="Quick Chat (Ctrl+Shift+P)"
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={handlePatPet}
+            className="rounded-full p-1.5 text-[#f6c967] transition hover:bg-[#252a3b]"
+            title="Pat Pet"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={handleToggleDnd}
+            className={`rounded-full p-1.5 transition hover:bg-[#252a3b] ${
+              status.dndActive ? "text-[#f46b7d]" : "text-[#9aa3ba]"
+            }`}
+            title={status.dndActive ? "Disable Do Not Disturb" : "Enable Do Not Disturb"}
+          >
+            <Moon className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={() => {
+              setMenuOpen(false);
+              api.openHubWindow();
+            }}
+            className="rounded-full p-1.5 text-[#6ee2f5] transition hover:bg-[#252a3b]"
+            title="Open Control Hub"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Interactive Pet Sprite */}
+      <div
+        onMouseDown={handleDragStart}
+        onDoubleClick={() => setChatOpen((v) => !v)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenuOpen((v) => !v);
+        }}
+        onMouseEnter={() => setMenuOpen(true)}
+        onMouseLeave={() => setMenuOpen(false)}
+        title="Drag to move • Double-click to chat • Hover/Right-click for quick menu"
+        className="group relative flex cursor-grab flex-col items-center active:cursor-grabbing"
+      >
+        <SpriteCanvas
+          petId={activePet.id}
+          manifest={activePet.manifest}
+          state={status.dndActive ? "sleep" : status.state}
+          scale={config.petScale}
+        />
+        <span className="mt-0.5 rounded-full bg-[#0e1017]/80 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
+          {status.dndActive ? "dnd · sleep" : status.state}
+        </span>
+      </div>
+    </div>
+  );
+}
