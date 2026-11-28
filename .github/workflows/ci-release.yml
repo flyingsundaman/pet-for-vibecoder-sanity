@@ -62,8 +62,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile || pnpm install
+      - name: Install frontend dependencies & build dist
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm build
 
       - name: Run Rust Windows check & unit tests
         working-directory: src-tauri
