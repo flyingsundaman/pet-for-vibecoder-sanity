@@ -6,6 +6,7 @@ pub mod os;
 pub mod petpack;
 pub mod rules;
 pub mod sanity;
+pub mod updater;
 pub mod webhook;
 
 use ai::AiBudgetGuard;
@@ -635,19 +636,42 @@ fn open_hub_window(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
+    updater::check_latest_release().await
+}
+
+#[tauri::command]
+async fn install_app_update(app: AppHandle) -> Result<String, String> {
+    updater::download_and_launch_update(&app).await
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_hub = MenuItem::with_id(app, "show_hub", "Open Control Hub", true, None::<&str>)?;
     let toggle_pet = MenuItem::with_id(app, "toggle_pet", "Toggle All Pets", true, None::<&str>)?;
     let toggle_dnd = MenuItem::with_id(app, "toggle_dnd", "Toggle Do Not Disturb", true, None::<&str>)?;
+    let check_updates = MenuItem::with_id(app, "check_updates", "Check for Updates", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit VibePet", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&show_hub, &toggle_pet, &toggle_dnd, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_hub, &toggle_pet, &toggle_dnd, &check_updates, &quit],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("VibePet — Vibecoder Squad Companion")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_hub" => open_hub_window(app.clone()),
+            "check_updates" => {
+                open_hub_window(app.clone());
+                let _ = app.emit("trigger-update-check", ());
+            }
             "toggle_pet" => {
                 if let Some(state) = app.try_state::<AppState>() {
                     let updated = {
@@ -980,6 +1004,16 @@ pub fn run() {
                 });
             }
 
+            let handle_update = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if let Ok(info) = updater::check_latest_release().await {
+                    if info.update_available {
+                        let _ = handle_update.emit("update-available", &info);
+                    }
+                }
+            });
+
             spawn_background_loops(handle, win_rx, hook_rx);
             Ok(())
         })
@@ -1011,6 +1045,9 @@ pub fn run() {
             trigger_manual_state,
             reset_coding_streak,
             open_hub_window,
+            get_app_version,
+            check_for_updates,
+            install_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VibePet");

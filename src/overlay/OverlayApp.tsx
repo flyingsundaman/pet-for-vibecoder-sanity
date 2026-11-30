@@ -45,10 +45,40 @@ export function OverlayApp() {
   const [bubbleVisible, setBubbleVisible] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPinned, setMenuPinned] = useState(false);
   const [input, setInput] = useState("");
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
   const dismissTimer = useRef<number | null>(null);
+  const menuCloseTimer = useRef<number | null>(null);
+
+  const clearMenuCloseTimer = () => {
+    if (menuCloseTimer.current) {
+      window.clearTimeout(menuCloseTimer.current);
+      menuCloseTimer.current = null;
+    }
+  };
+
+  const handleHoverEnter = () => {
+    clearMenuCloseTimer();
+    if (!chatOpen) {
+      setMenuOpen(true);
+    }
+  };
+
+  const handleHoverLeave = () => {
+    if (menuPinned) return;
+    clearMenuCloseTimer();
+    menuCloseTimer.current = window.setTimeout(() => {
+      setMenuOpen(false);
+    }, 450);
+  };
+
+  const closeMenu = () => {
+    clearMenuCloseTimer();
+    setMenuPinned(false);
+    setMenuOpen(false);
+  };
 
   useEffect(() => {
     document.body.classList.add("overlay-mode");
@@ -97,12 +127,13 @@ export function OverlayApp() {
     api.onSummonQuickChat(() => {
       if (instanceId === "primary") {
         setChatOpen(true);
-        setMenuOpen(false);
+        closeMenu();
       }
     }).then((fn) => (unlistenSummon = fn));
 
     return () => {
       if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
+      clearMenuCloseTimer();
       unlistenStatus?.();
       unlistenCfg?.();
       unlistenPets?.();
@@ -142,6 +173,7 @@ export function OverlayApp() {
     };
     const saved = await api.saveConfig(next);
     setConfig(saved);
+    closeMenu();
   };
 
   const handleSendChat = async (e: React.FormEvent) => {
@@ -179,7 +211,7 @@ export function OverlayApp() {
       instanceId,
     );
     setBubbleVisible(true);
-    setMenuOpen(false);
+    closeMenu();
   };
 
   if (!activePet || !config || !slot) {
@@ -240,72 +272,103 @@ export function OverlayApp() {
         )
       )}
 
-      {/* Quick Action Strip (shown on hover / right-click) */}
-      {menuOpen && (
-        <div className="mb-1.5 flex items-center gap-1 rounded-full border border-[#333950] bg-[#151822]/95 px-2 py-1 shadow-xl backdrop-blur-md">
-          <button
-            onClick={() => {
-              setChatOpen((v) => !v);
-              setMenuOpen(false);
-            }}
-            className="rounded-full p-1.5 text-[#7be495] transition hover:bg-[#252a3b]"
-            title="Quick Chat"
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={handlePatPet}
-            className="rounded-full p-1.5 text-[#f6c967] transition hover:bg-[#252a3b]"
-            title="Pat Pet"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={handleToggleDnd}
-            className={`rounded-full p-1.5 transition hover:bg-[#252a3b] ${
-              status.dndActive ? "text-[#f46b7d]" : "text-[#9aa3ba]"
-            }`}
-            title={status.dndActive ? "Disable Do Not Disturb" : "Enable Do Not Disturb"}
-          >
-            <Moon className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={() => {
-              setMenuOpen(false);
-              api.openHubWindow();
-            }}
-            className="rounded-full p-1.5 text-[#6ee2f5] transition hover:bg-[#252a3b]"
-            title="Open Control Hub"
-          >
-            <Settings className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Interactive Pet Sprite */}
+      {/* Unified Hover Wrapper (Menu + Zero-Gap Bridge + Pet Sprite) */}
       <div
-        onMouseDown={handleDragStart}
-        onDoubleClick={() => setChatOpen((v) => !v)}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setMenuOpen((v) => !v);
-        }}
-        onMouseEnter={() => setMenuOpen(true)}
-        onMouseLeave={() => setMenuOpen(false)}
-        title="Drag to move • Double-click to chat • Hover/Right-click for quick menu"
-        className="group relative flex cursor-grab flex-col items-center active:cursor-grabbing"
+        data-testid="pet-hover-zone"
+        onMouseEnter={handleHoverEnter}
+        onMouseLeave={handleHoverLeave}
+        className="group relative flex flex-col items-center"
       >
-        <SpriteCanvas
-          petId={activePet.id}
-          manifest={activePet.manifest}
-          state={status.dndActive ? "sleep" : status.state}
-          scale={slot.scale}
-        />
-        <span className="mt-0.5 rounded-full bg-[#0e1017]/85 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
-          {slot.boundSource !== "all" ? `${slot.boundSource} · ` : ""}
-          {status.dndActive ? "dnd · sleep" : status.state}
-        </span>
+        {/* Quick Action Strip with zero-gap pb-2 hover bridge */}
+        {(menuOpen || menuPinned) && !chatOpen && (
+          <div
+            data-testid="pet-quick-menu"
+            onMouseEnter={handleHoverEnter}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="pb-2"
+          >
+            <div className="flex items-center gap-1 rounded-full border border-[#333950] bg-[#151822]/95 px-2 py-1 shadow-xl backdrop-blur-md">
+              <button
+                type="button"
+                onClick={() => {
+                  setChatOpen((v) => !v);
+                  closeMenu();
+                }}
+                className="cursor-pointer rounded-full p-1.5 text-[#7be495] transition hover:bg-[#252a3b]"
+                title="Quick Chat"
+                aria-label="Quick Chat"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handlePatPet}
+                className="cursor-pointer rounded-full p-1.5 text-[#f6c967] transition hover:bg-[#252a3b]"
+                title="Pat Pet"
+                aria-label="Pat Pet"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleDnd}
+                className={`cursor-pointer rounded-full p-1.5 transition hover:bg-[#252a3b] ${
+                  status.dndActive ? "text-[#f46b7d]" : "text-[#9aa3ba]"
+                }`}
+                title={status.dndActive ? "Disable Do Not Disturb" : "Enable Do Not Disturb"}
+                aria-label="Toggle Do Not Disturb"
+              >
+                <Moon className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeMenu();
+                  api.openHubWindow();
+                }}
+                className="cursor-pointer rounded-full p-1.5 text-[#6ee2f5] transition hover:bg-[#252a3b]"
+                title="Open Control Hub"
+                aria-label="Open Control Hub"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Interactive Pet Sprite */}
+        <div
+          data-testid="pet-sprite-hitbox"
+          onMouseDown={handleDragStart}
+          onDoubleClick={() => {
+            setChatOpen((v) => !v);
+            closeMenu();
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            clearMenuCloseTimer();
+            setMenuPinned((prev) => {
+              const next = !prev;
+              setMenuOpen(next);
+              return next;
+            });
+          }}
+          title="Drag to move • Double-click to chat • Hover or Right-click to pin quick menu"
+          className="flex cursor-grab flex-col items-center active:cursor-grabbing"
+        >
+          <SpriteCanvas
+            petId={activePet.id}
+            manifest={activePet.manifest}
+            state={status.dndActive ? "sleep" : status.state}
+            scale={slot.scale}
+          />
+          <span className="mt-0.5 rounded-full bg-[#0e1017]/85 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
+            {slot.boundSource !== "all" ? `${slot.boundSource} · ` : ""}
+            {status.dndActive ? "dnd · sleep" : status.state}
+          </span>
+        </div>
       </div>
     </div>
   );
 }
+

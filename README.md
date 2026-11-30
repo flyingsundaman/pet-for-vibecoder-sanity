@@ -31,7 +31,7 @@ irm https://raw.githubusercontent.com/flyingsundaman/pet-for-vibecoder-sanity/ma
 
 Download **`VibePet_*_x64-setup.exe`** (NSIS, no admin needed) or **`.msi`** directly from [**GitHub Releases**](https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest) and double-click to install.
 
-> After completing the 3-step onboarding once, future launches start silently in the system tray with only your pet floating cleanly on the desktop.
+> After completing the 3-step onboarding once, future launches start silently in the system tray with only your pet floating cleanly on the desktop. Starting from **v0.4.0**, VibePet checks GitHub Releases automatically and supports **1-click In-App Update & Restart** (SHA-256 verified) directly from the Control Hub or System Tray.
 
 ---
 

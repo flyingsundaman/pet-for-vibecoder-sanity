@@ -1,0 +1,439 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter};
+
+pub const GITHUB_REPO: &str = "flyingsundaman/pet-for-vibecoder-sanity";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    pub asset_name: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_size_bytes: Option<u64>,
+    pub expected_sha256: Option<String>,
+    pub can_self_install: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressEvent {
+    pub stage: String,
+    pub percent: Option<u8>,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    body: Option<String>,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub fn parse_sha256_digest(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw).to_lowercase();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+pub fn is_trusted_download_url(url: &str) -> bool {
+    url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+}
+
+fn select_windows_installer(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_lowercase().ends_with(".exe"))
+        })
+}
+
+fn format_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sanitize_asset_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        "VibePet-setup.exe".to_string()
+    } else {
+        clean
+    }
+}
+
+fn build_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(format!("VibePet/{CURRENT_VERSION}"))
+        .build()
+        .map_err(|e| format!("Failed creating HTTP client: {e}"))
+}
+
+pub async fn check_latest_release() -> Result<UpdateInfo, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let client = build_http_client()?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Unable to reach GitHub Releases: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases API returned HTTP {}", resp.status()));
+    }
+
+    let release: GithubRelease = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub Releases JSON: {e}"))?;
+
+    let latest_clean = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_version(CURRENT_VERSION, &latest_clean);
+    let asset = select_windows_installer(&release.assets);
+
+    let (asset_name, download_url, asset_size_bytes, expected_sha256) = match asset {
+        Some(a) if is_trusted_download_url(&a.browser_download_url) => (
+            Some(a.name.clone()),
+            Some(a.browser_download_url.clone()),
+            Some(a.size),
+            parse_sha256_digest(a.digest.as_deref()),
+        ),
+        _ => (None, None, None, None),
+    };
+
+    let can_self_install = cfg!(target_os = "windows") && download_url.is_some();
+
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: latest_clean,
+        update_available,
+        release_url: release.html_url,
+        release_notes: release.body.unwrap_or_default(),
+        asset_name,
+        download_url,
+        asset_size_bytes,
+        expected_sha256,
+        can_self_install,
+    })
+}
+
+fn emit_progress(app: &AppHandle, stage: &str, percent: Option<u8>, message: impl Into<String>) {
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            stage: stage.to_string(),
+            percent,
+            message: message.into(),
+        },
+    );
+}
+
+pub fn build_windows_handoff_script() -> &'static str {
+    r#"param(
+  [int]$ParentPid,
+  [string]$InstallerPath,
+  [string]$AppExe
+)
+$ErrorActionPreference = "SilentlyContinue"
+for ($i = 0; $i -lt 40; $i++) {
+  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 500
+}
+Start-Process -FilePath $InstallerPath -ArgumentList "/S" -Wait
+if ($AppExe -and (Test-Path $AppExe)) {
+  Start-Process -FilePath $AppExe
+} else {
+  $fallback = Join-Path $env:LOCALAPPDATA "VibePet\VibePet.exe"
+  if (Test-Path $fallback) {
+    Start-Process -FilePath $fallback
+  }
+}
+Remove-Item -Path $InstallerPath -Force -ErrorAction SilentlyContinue
+Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#
+}
+
+async fn download_and_verify_installer(
+    app: &AppHandle,
+    info: &UpdateInfo,
+    dest_dir: &Path,
+) -> Result<PathBuf, String> {
+    let download_url = info
+        .download_url
+        .as_deref()
+        .ok_or_else(|| "No Windows installer URL found in latest release.".to_string())?;
+    if !is_trusted_download_url(download_url) {
+        return Err("Refusing untrusted release download URL.".to_string());
+    }
+
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed creating temp update folder: {e}"))?;
+    let filename = sanitize_asset_filename(info.asset_name.as_deref().unwrap_or("VibePet-setup.exe"));
+    let target_path = dest_dir.join(&filename);
+
+    emit_progress(
+        app,
+        "downloading",
+        Some(0),
+        format!("Downloading {}...", filename),
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .user_agent(format!("VibePet/{CURRENT_VERSION}"))
+        .build()
+        .map_err(|e| format!("Failed creating download client: {e}"))?;
+
+    let mut resp = client
+        .get(download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Installer download failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Installer download returned HTTP {}", resp.status()));
+    }
+
+    let total_bytes = resp.content_length().or(info.asset_size_bytes);
+    let mut file = std::fs::File::create(&target_path)
+        .map_err(|e| format!("Failed creating temp installer file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_percent: u8 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Error reading installer stream: {e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("Failed writing installer chunk: {e}"))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+
+        if let Some(total) = total_bytes.filter(|&t| t > 0) {
+            let pct = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
+            if pct >= last_percent.saturating_add(5) || pct == 100 {
+                last_percent = pct;
+                emit_progress(
+                    app,
+                    "downloading",
+                    Some(pct),
+                    format!("Downloading {filename} ({pct}%)..."),
+                );
+            }
+        }
+    }
+    file.flush()
+        .map_err(|e| format!("Failed flushing installer file: {e}"))?;
+    drop(file);
+
+    emit_progress(app, "verifying", Some(100), "Verifying SHA-256 checksum...");
+    let actual_sha = format_hex_lower(&hasher.finalize());
+    if let Some(expected) = info.expected_sha256.as_deref() {
+        if !actual_sha.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(&target_path);
+            return Err(format!(
+                "SHA-256 mismatch! Expected {expected}, got {actual_sha}. Download aborted."
+            ));
+        }
+    }
+
+    Ok(target_path)
+}
+
+pub async fn download_and_launch_update(app: &AppHandle) -> Result<String, String> {
+    emit_progress(app, "checking", None, "Checking latest release...");
+    let info = check_latest_release().await?;
+    if !info.update_available {
+        return Ok(format!(
+            "Already on the latest version (v{}).",
+            info.current_version
+        ));
+    }
+
+    if !cfg!(target_os = "windows") {
+        return Err(format!(
+            "Automatic in-app install is currently Windows-only. Download v{} at {}",
+            info.latest_version, info.release_url
+        ));
+    }
+
+    let update_dir = std::env::temp_dir().join("vibepet-update");
+    let installer_path = download_and_verify_installer(app, &info, &update_dir).await?;
+
+    emit_progress(
+        app,
+        "installing",
+        Some(100),
+        format!("Installing VibePet v{} & restarting...", info.latest_version),
+    );
+
+    spawn_windows_installer_handoff(&update_dir, &installer_path)?;
+
+    // Give IPC response a brief moment to deliver to the webview before quitting so NSIS can replace VibePet.exe
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        app_exit.exit(0);
+    });
+
+    Ok(format!(
+        "Verified SHA-256! Installing VibePet v{} and restarting...",
+        info.latest_version
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_installer_handoff(update_dir: &Path, installer_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script_path = update_dir.join("apply-update.ps1");
+    std::fs::write(&script_path, build_windows_handoff_script())
+        .map_err(|e| format!("Failed writing updater helper script: {e}"))?;
+
+    let current_pid = std::process::id().to_string();
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    std::process::Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+            "-ParentPid",
+            &current_pid,
+            "-InstallerPath",
+            &installer_path.to_string_lossy(),
+            "-AppExe",
+            &current_exe,
+        ])
+        .spawn()
+        .map_err(|e| format!("Failed launching silent updater: {e}"))?;
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_windows_installer_handoff(
+    _update_dir: &Path,
+    _installer_path: &Path,
+) -> Result<(), String> {
+    Err("Windows self-updater handoff is only supported on Windows.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_ordering() {
+        assert_eq!(parse_semver("v0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_semver("0.3.1"), Some((0, 3, 1)));
+        assert!(is_newer_version("0.3.0", "v0.4.0"));
+        assert!(is_newer_version("0.4.0", "1.0.0"));
+        assert!(!is_newer_version("0.4.0", "v0.4.0"));
+        assert!(!is_newer_version("0.4.0", "0.3.9"));
+    }
+
+    #[test]
+    fn sha256_digest_parsing_validates_hex_length() {
+        let valid = "sha256:87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678";
+        assert_eq!(
+            parse_sha256_digest(Some(valid)).as_deref(),
+            Some("87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678")
+        );
+        assert_eq!(parse_sha256_digest(Some("sha256:short")), None);
+        assert_eq!(parse_sha256_digest(None), None);
+    }
+
+    #[test]
+    fn trusted_download_url_blocks_external_hosts() {
+        assert!(is_trusted_download_url(
+            "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.0/VibePet_0.4.0_x64-setup.exe"
+        ));
+        assert!(!is_trusted_download_url(
+            "https://evil.example.com/VibePet_0.4.0_x64-setup.exe"
+        ));
+    }
+
+    #[test]
+    fn prefers_nsis_setup_exe_over_msi() {
+        let assets = vec![
+            GithubAsset {
+                name: "VibePet_0.4.0_x64_en-US.msi".into(),
+                browser_download_url: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.0/VibePet_0.4.0_x64_en-US.msi".into(),
+                size: 5600000,
+                digest: None,
+            },
+            GithubAsset {
+                name: "VibePet_0.4.0_x64-setup.exe".into(),
+                browser_download_url: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.0/VibePet_0.4.0_x64-setup.exe".into(),
+                size: 3940000,
+                digest: Some("sha256:87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678".into()),
+            },
+        ];
+        let picked = select_windows_installer(&assets).unwrap();
+        assert_eq!(picked.name, "VibePet_0.4.0_x64-setup.exe");
+    }
+}

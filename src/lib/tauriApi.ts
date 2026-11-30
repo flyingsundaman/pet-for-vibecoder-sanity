@@ -15,6 +15,8 @@ import type {
   PetSummary,
   RunningAppInfo,
   StateAnimation,
+  UpdateInfo,
+  UpdateProgressEvent,
   WebhookEventPayload,
 } from "../types";
 
@@ -562,6 +564,36 @@ export const api = {
     return invoke("open_hub_window");
   },
 
+  async getAppVersion(): Promise<string> {
+    if (!isTauriRuntime()) return "0.4.0";
+    return invoke<string>("get_app_version");
+  },
+
+  async checkForUpdates(): Promise<UpdateInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        currentVersion: "0.4.0",
+        latestVersion: "0.4.0",
+        updateAvailable: false,
+        releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
+        releaseNotes: "",
+        assetName: null,
+        downloadUrl: null,
+        assetSizeBytes: null,
+        expectedSha256: null,
+        canSelfInstall: false,
+      };
+    }
+    return invoke<UpdateInfo>("check_for_updates");
+  },
+
+  async installAppUpdate(): Promise<string> {
+    if (!isTauriRuntime()) {
+      return "In-app installer is available in the Windows desktop app.";
+    }
+    return invoke<string>("install_app_update");
+  },
+
   async onStatusChanged(cb: (status: PetRuntimeStatus) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<PetRuntimeStatus>("pet-status-changed", (e) => cb(e.payload));
@@ -580,5 +612,20 @@ export const api = {
   async onSummonQuickChat(cb: () => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen("summon-quick-chat", () => cb());
+  },
+
+  async onUpdateAvailable(cb: (info: UpdateInfo) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<UpdateInfo>("update-available", (e) => cb(e.payload));
+  },
+
+  async onUpdateProgress(cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<UpdateProgressEvent>("update-progress", (e) => cb(e.payload));
+  },
+
+  async onTriggerUpdateCheck(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen("trigger-update-check", () => cb());
   },
 };

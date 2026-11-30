@@ -4,7 +4,9 @@ import { computeSpriteSlice, formatStreakDuration } from "../lib/spriteMath";
 import { api } from "../lib/tauriApi";
 import { BindingsTab } from "../hub/BindingsTab";
 import { HooksTab } from "../hub/HooksTab";
+import { HubApp } from "../hub/HubApp";
 import { PetStudioTab } from "../hub/PetStudioTab";
+import { OverlayApp } from "../overlay/OverlayApp";
 import type { AppConfig } from "../types";
 
 const MOCK_CONFIG: AppConfig = {
@@ -177,3 +179,61 @@ describe("PetStudioTab Multi-Pet Squad", () => {
     expect(updated.activePets[1].petId).toBe("spike-hedgehog");
   });
 });
+
+describe("OverlayApp floating quick menu", () => {
+  it("stays clickable when cursor moves from pet onto quick menu and supports right-click pinning", async () => {
+    const openHubSpy = vi.spyOn(api, "openHubWindow").mockResolvedValue(undefined);
+    render(<OverlayApp />);
+
+    const hoverZone = await screen.findByTestId("pet-hover-zone");
+    fireEvent.mouseEnter(hoverZone);
+
+    const quickMenu = await screen.findByTestId("pet-quick-menu");
+    expect(quickMenu).toBeInTheDocument();
+
+    // Moving cursor into menu after leaving pet keeps menu open and clickable
+    fireEvent.mouseEnter(quickMenu);
+    fireEvent.click(screen.getByRole("button", { name: /Open Control Hub/i }));
+    expect(openHubSpy).toHaveBeenCalledTimes(1);
+
+    // Right-click pins the menu so mouseLeave does not immediately hide it
+    const hitbox = screen.getByTestId("pet-sprite-hitbox");
+    fireEvent.contextMenu(hitbox);
+    expect(await screen.findByTestId("pet-quick-menu")).toBeInTheDocument();
+    fireEvent.mouseLeave(hoverZone);
+    expect(screen.getByTestId("pet-quick-menu")).toBeInTheDocument();
+
+    openHubSpy.mockRestore();
+  });
+});
+
+describe("HubApp in-app updater", () => {
+  it("shows SHA-256 verified Update & Restart banner when a newer GitHub release is found", async () => {
+    const getCfgSpy = vi.spyOn(api, "getConfig").mockResolvedValue(MOCK_CONFIG);
+    const checkSpy = vi.spyOn(api, "checkForUpdates").mockResolvedValue({
+      currentVersion: "0.4.0",
+      latestVersion: "0.5.0",
+      updateAvailable: true,
+      releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/tag/v0.5.0",
+      releaseNotes: "New features",
+      assetName: "VibePet_0.5.0_x64-setup.exe",
+      downloadUrl:
+        "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.5.0/VibePet_0.5.0_x64-setup.exe",
+      assetSizeBytes: 3_950_000,
+      expectedSha256: "87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678",
+      canSelfInstall: true,
+    });
+
+    render(<HubApp />);
+    const checkBtn = await screen.findByRole("button", { name: /Check Updates/i });
+    fireEvent.click(checkBtn);
+
+    expect(await screen.findByText(/VibePet v0\.5\.0 is ready/i)).toBeInTheDocument();
+    expect(screen.getByText("SHA-256")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Update & Restart/i })).toBeInTheDocument();
+
+    checkSpy.mockRestore();
+    getCfgSpy.mockRestore();
+  });
+});
+

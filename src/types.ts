@@ -220,3 +220,23 @@ export interface WebhookEventPayload {
   askAi?: boolean;
   customState?: PetState | null;
 }
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  assetName: string | null;
+  downloadUrl: string | null;
+  assetSizeBytes: number | null;
+  expectedSha256: string | null;
+  canSelfInstall: boolean;
+}
+
+export interface UpdateProgressEvent {
+  stage: "checking" | "downloading" | "verifying" | "installing" | "error" | string;
+  percent: number | null;
+  message: string;
+}
+

@@ -23,6 +23,8 @@ Write-Host "  Downloading $($Asset.name) ($($Release.tag_name))..." -ForegroundC
 Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $TempFile
 
 Write-Host "  Installing VibePet..." -ForegroundColor Cyan
+Get-Process -Name "VibePet" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
 if ($Asset.name -like "*.exe") {
     # NSIS silent current-user install (no admin prompt)
     Start-Process -FilePath $TempFile -ArgumentList "/S" -Wait
