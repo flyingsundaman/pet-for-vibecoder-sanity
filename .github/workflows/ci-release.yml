@@ -78,8 +78,13 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "VibePet v__VERSION__"
-          releaseBody: "Download the `.exe` (NSIS) or `.msi` installer below to install VibePet on Windows."
-          releaseDraft: true
+          releaseBody: |
+            ### Quick Install (Windows — 1-Line PowerShell)
+            ```powershell
+            irm https://raw.githubusercontent.com/flyingsundaman/pet-for-vibecoder-sanity/main/install.ps1 | iex
+            ```
+            Or download the `.exe` (NSIS) / `.msi` installer directly from Assets below.
+          releaseDraft: false
           prerelease: false
         if: startsWith(github.ref, 'refs/tags/v')
 

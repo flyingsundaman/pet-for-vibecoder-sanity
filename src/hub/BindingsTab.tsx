@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
+import { Crosshair, Plus, RefreshCw, Search, ShieldAlert, Trash2 } from "lucide-react";
 import { api } from "../lib/tauriApi";
 import {
   ALL_PET_STATES,
@@ -17,6 +17,9 @@ interface BindingsTabProps {
 export function BindingsTab({ config, onSave }: BindingsTabProps) {
   const [runningApps, setRunningApps] = useState<RunningAppInfo[]>([]);
   const [loadingApps, setLoadingApps] = useState(false);
+  const [appFilter, setAppFilter] = useState("");
+  const [captureCountdown, setCaptureCountdown] = useState<number | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
 
   const [newName, setNewName] = useState("");
   const [newProcess, setNewProcess] = useState("");
@@ -43,6 +46,29 @@ export function BindingsTab({ config, onSave }: BindingsTabProps) {
     await onSave({ ...config, rules: [rule, ...config.rules] });
   };
 
+  const handleCaptureWindow = async () => {
+    if (captureCountdown !== null) return;
+    setCaptureNotice(null);
+    setCaptureCountdown(3);
+    const timer = window.setInterval(() => {
+      setCaptureCountdown((prev) => (prev && prev > 1 ? prev - 1 : prev));
+    }, 1000);
+    try {
+      const captured = await api.captureWindowAfterDelay(3);
+      setNewProcess(captured.processName);
+      setNewName(captured.processName.replace(/\.exe$/i, ""));
+      setNewTitle("");
+      setCaptureNotice(
+        `Captured "${captured.processName}" (${captured.windowTitle || "untitled"}). Click "Add Rule" below or tweak its state!`,
+      );
+    } catch (err) {
+      setCaptureNotice(`Capture failed: ${String(err)}`);
+    } finally {
+      window.clearInterval(timer);
+      setCaptureCountdown(null);
+    }
+  };
+
   const handleCreateRule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newProcess.trim()) return;
@@ -67,6 +93,7 @@ export function BindingsTab({ config, onSave }: BindingsTabProps) {
     setNewProcess("");
     setNewTitle("");
     setNewBubble("");
+    setCaptureNotice(null);
   };
 
   const handleQuickBind = async (app: RunningAppInfo) => {
@@ -127,40 +154,89 @@ export function BindingsTab({ config, onSave }: BindingsTabProps) {
     });
   };
 
+  const filteredApps = runningApps.filter((app) => {
+    const q = appFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      app.processName.toLowerCase().includes(q) ||
+      app.windowTitle.toLowerCase().includes(q)
+    );
+  });
+
   return (
     <div className="space-y-6">
-      {/* Live Running Apps Picker */}
+      {/* Seamless Window Capture + Running Apps Picker */}
       <section className="rounded-2xl border border-[#252a3b] bg-[#151822] p-5">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-white">
-              Currently Running Apps
+              Bind Any Open App (Zero Typing)
             </h3>
             <p className="text-xs text-[#848ea6]">
-              Click any open window to bind your pet to it in one click.
+              Click <strong className="text-[#dce3f2]">Pick Active Window</strong>{" "}
+              and switch to Antigravity, Codex terminal, or any app — or pick from
+              running windows below.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={refreshApps}
-            className="flex items-center gap-1.5 rounded-lg border border-[#333950] px-3 py-1.5 text-xs text-[#b7c0d6] transition hover:border-[#7be495] hover:text-white"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingApps ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCaptureWindow}
+              disabled={captureCountdown !== null}
+              className="flex items-center gap-1.5 rounded-lg bg-[#4fd180] px-3.5 py-1.5 text-xs font-semibold text-[#0e1017] transition hover:bg-[#7be495] disabled:opacity-70"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              {captureCountdown !== null
+                ? `Click target app in ${captureCountdown}s...`
+                : "Pick Active Window (3s)"}
+            </button>
+            <button
+              type="button"
+              onClick={refreshApps}
+              className="flex items-center gap-1.5 rounded-lg border border-[#333950] px-3 py-1.5 text-xs text-[#b7c0d6] transition hover:border-[#7be495] hover:text-white"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loadingApps ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          {runningApps.map((app) => (
+        {captureNotice && (
+          <p className="mb-3 rounded-lg bg-[#4fd180]/10 px-3 py-2 font-mono text-xs text-[#7be495]">
+            {captureNotice}
+          </p>
+        )}
+
+        <div className="relative mb-3">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#68718a]" />
+          <input
+            value={appFilter}
+            onChange={(e) => setAppFilter(e.target.value)}
+            placeholder="Filter open windows (e.g. Antigravity, codex, Chrome)..."
+            className="w-full rounded-lg border border-[#2d3347] bg-[#0e1017] py-2 pl-8 pr-3 text-xs text-white placeholder-[#68718a] focus:border-[#7be495] focus:outline-none"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {filteredApps.map((app) => (
             <button
-              key={app.processName}
+              key={`${app.processName}-${app.windowTitle}`}
               type="button"
               onClick={() => handleQuickBind(app)}
-              title={app.windowTitle}
-              className="flex items-center gap-2 rounded-lg border border-[#2d3347] bg-[#0e1017] px-3 py-1.5 text-xs text-[#dce3f2] transition hover:border-[#4fd180] hover:text-[#7be495]"
+              title={`Bind ${app.processName}`}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[#2d3347] bg-[#0e1017] px-3 py-2 text-left text-xs text-[#dce3f2] transition hover:border-[#4fd180]"
             >
-              <Plus className="h-3.5 w-3.5 text-[#7be495]" />
-              <span className="font-mono">{app.processName}</span>
+              <div className="min-w-0">
+                <div className="truncate font-mono text-[#7be495]">
+                  {app.processName}
+                </div>
+                <div className="truncate text-[11px] text-[#848ea6]">
+                  {app.windowTitle || "Active window"}
+                </div>
+              </div>
+              <Plus className="h-4 w-4 shrink-0 text-[#7be495]" />
             </button>
           ))}
         </div>
@@ -169,26 +245,26 @@ export function BindingsTab({ config, onSave }: BindingsTabProps) {
       {/* Add Custom Binding Rule */}
       <section className="rounded-2xl border border-[#252a3b] bg-[#151822] p-5">
         <h3 className="mb-3 text-sm font-semibold text-white">
-          Add Custom Binding Rule
+          Add Custom Window / App Rule
         </h3>
         <form onSubmit={handleCreateRule} className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <input
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
-            placeholder="Rule label (e.g. Figma Design)"
+            placeholder="Rule label (e.g. Antigravity or Codex)"
             className="rounded-lg border border-[#2d3347] bg-[#0e1017] px-3 py-2 text-xs text-white placeholder-[#68718a] focus:border-[#7be495] focus:outline-none"
           />
           <input
             value={newProcess}
             onChange={(e) => setNewProcess(e.target.value)}
-            placeholder="Process name (e.g. Figma.exe or *)"
+            placeholder="Process name (e.g. Antigravity.exe or *)"
             required
             className="rounded-lg border border-[#2d3347] bg-[#0e1017] px-3 py-2 font-mono text-xs text-white placeholder-[#68718a] focus:border-[#7be495] focus:outline-none"
           />
           <input
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
-            placeholder="Window title contains (optional)"
+            placeholder="Window title contains (optional, e.g. codex)"
             className="rounded-lg border border-[#2d3347] bg-[#0e1017] px-3 py-2 text-xs text-white placeholder-[#68718a] focus:border-[#7be495] focus:outline-none"
           />
           <select

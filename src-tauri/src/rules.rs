@@ -1,5 +1,6 @@
 use crate::models::{
-    ActiveWindowInfo, BindingRule, PetState, WebhookEventKind, WebhookEventPayload,
+    ActiveWindowInfo, BindingRule, CustomAgentBinding, PetState, WebhookEventKind,
+    WebhookEventPayload,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,35 +102,67 @@ pub struct WebhookEvaluation {
     pub event_key: &'static str,
 }
 
-pub fn evaluate_webhook_event(payload: &WebhookEventPayload) -> WebhookEvaluation {
+pub fn evaluate_webhook_event(
+    payload: &WebhookEventPayload,
+    custom_agents: &[CustomAgentBinding],
+) -> WebhookEvaluation {
+    let source_lower = payload.source.trim().to_lowercase();
+    let matched_agent = custom_agents.iter().find(|a| {
+        a.enabled && {
+            let key = a.source_key.trim().to_lowercase();
+            !key.is_empty() && (source_lower == key || source_lower.contains(&key))
+        }
+    });
+
+    let apply_prefix = |msg: Option<String>| -> Option<String> {
+        let prefix = matched_agent
+            .and_then(|a| a.bubble_prefix.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (prefix, msg) {
+            (Some(p), Some(m)) if !m.trim().is_empty() && !m.starts_with(p) => {
+                Some(format!("{p} {m}"))
+            }
+            (_, other) => other,
+        }
+    };
+
     match payload.event {
         WebhookEventKind::Thinking => WebhookEvaluation {
-            state: PetState::Thinking,
-            bubble_text: payload.message.clone(),
+            state: matched_agent
+                .map(|a| a.thinking_state)
+                .unwrap_or(PetState::Thinking),
+            bubble_text: apply_prefix(payload.message.clone()),
             chime_kind: None,
             event_key: "thinking",
         },
         WebhookEventKind::Done => WebhookEvaluation {
-            state: PetState::Celebrate,
-            bubble_text: payload.message.clone(),
+            state: matched_agent
+                .map(|a| a.done_state)
+                .unwrap_or(PetState::Celebrate),
+            bubble_text: apply_prefix(payload.message.clone()),
             chime_kind: Some("done".into()),
             event_key: "done",
         },
         WebhookEventKind::Error => WebhookEvaluation {
-            state: PetState::Error,
-            bubble_text: payload.message.clone(),
+            state: matched_agent
+                .map(|a| a.error_state)
+                .unwrap_or(PetState::Error),
+            bubble_text: apply_prefix(payload.message.clone()),
             chime_kind: Some("error".into()),
             event_key: "error",
         },
         WebhookEventKind::NeedsApproval => WebhookEvaluation {
-            state: PetState::Talk,
-            bubble_text: payload.message.clone(),
+            state: matched_agent
+                .map(|a| a.approval_state)
+                .unwrap_or(PetState::Talk),
+            bubble_text: apply_prefix(payload.message.clone()),
             chime_kind: Some("approval".into()),
             event_key: "needs_approval",
         },
         WebhookEventKind::Custom => WebhookEvaluation {
             state: payload.custom_state.unwrap_or(PetState::Talk),
-            bubble_text: payload.message.clone(),
+            bubble_text: apply_prefix(payload.message.clone()),
             chime_kind: Some("done".into()),
             event_key: "custom",
         },
@@ -139,7 +172,9 @@ pub fn evaluate_webhook_event(payload: &WebhookEventPayload) -> WebhookEvaluatio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{default_binding_rules, default_blacklist, RuleAction, RuleMatch};
+    use crate::models::{
+        default_binding_rules, default_blacklist, default_custom_agents, RuleAction, RuleMatch,
+    };
 
     #[test]
     fn blacklist_overrides_any_rule() {
@@ -188,17 +223,21 @@ mod tests {
     }
 
     #[test]
-    fn webhook_event_maps_to_expected_pet_state_and_chime() {
+    fn webhook_event_applies_custom_agent_binding_override() {
+        let mut agents = default_custom_agents();
+        agents[0].thinking_state = PetState::Walk; // Antigravity custom override
         let payload = WebhookEventPayload {
-            source: "claude-code".into(),
-            event: WebhookEventKind::NeedsApproval,
-            message: Some("Approve bash command?".into()),
+            source: "antigravity".into(),
+            event: WebhookEventKind::Thinking,
+            message: Some("Planning refactor...".into()),
             ask_ai: false,
             custom_state: None,
         };
-        let res = evaluate_webhook_event(&payload);
-        assert_eq!(res.state, PetState::Talk);
-        assert_eq!(res.chime_kind.as_deref(), Some("approval"));
-        assert_eq!(res.bubble_text.as_deref(), Some("Approve bash command?"));
+        let res = evaluate_webhook_event(&payload, &agents);
+        assert_eq!(res.state, PetState::Walk);
+        assert_eq!(
+            res.bubble_text.as_deref(),
+            Some("[Antigravity] Planning refactor...")
+        );
     }
 }

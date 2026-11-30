@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { computeSpriteSlice, formatStreakDuration } from "../lib/spriteMath";
 import { BindingsTab } from "../hub/BindingsTab";
+import { HooksTab } from "../hub/HooksTab";
 import type { AppConfig } from "../types";
 
 const MOCK_CONFIG: AppConfig = {
@@ -13,13 +14,26 @@ const MOCK_CONFIG: AppConfig = {
   launchAtLogin: false,
   rules: [
     {
-      id: "rule-vscode",
-      name: "VS Code",
+      id: "rule-antigravity",
+      name: "Google Antigravity",
       enabled: true,
       isCodingApp: true,
-      match: { processName: "Code.exe", titleContains: null },
+      match: { processName: "Antigravity.exe", titleContains: null },
       action: { state: "coding", bubbleText: null, sfx: null },
-      priority: 20,
+      priority: 25,
+    },
+  ],
+  customAgents: [
+    {
+      id: "agent-antigravity",
+      name: "Antigravity",
+      sourceKey: "antigravity",
+      enabled: true,
+      thinkingState: "thinking",
+      doneState: "celebrate",
+      errorState: "error",
+      approvalState: "talk",
+      bubblePrefix: "[Antigravity]",
     },
   ],
   blacklist: ["1Password.exe"],
@@ -98,5 +112,28 @@ describe("BindingsTab", () => {
     fireEvent.click(screen.getByRole("button", { name: /Add to Blacklist/i }));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
     expect(onSave.mock.calls[1][0].blacklist).toContain("Banking");
+  });
+});
+
+describe("HooksTab", () => {
+  it("renders Antigravity & Codex 1-click connectors and creates a custom agent profile", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<HooksTab config={MOCK_CONFIG} onSave={onSave} />);
+
+    expect(await screen.findByText("Google Antigravity (IDE & CLI)")).toBeInTheDocument();
+    expect(screen.getByText("OpenAI Codex CLI")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/Agent Name/i), {
+      target: { value: "OpenCode" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Webhook source key/i), {
+      target: { value: "opencode" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Add Agent Binding/i }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const updatedCfg: AppConfig = onSave.mock.calls[0][0];
+    expect(updatedCfg.customAgents[0].sourceKey).toBe("opencode");
+    expect(updatedCfg.customAgents[0].name).toBe("OpenCode");
   });
 });

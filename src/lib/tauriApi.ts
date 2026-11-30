@@ -1,11 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActiveWindowInfo,
   AiProvider,
   AppConfig,
   ChatMessage,
   ChatResponse,
   HookPresets,
+  IntegrationActionResult,
+  IntegrationStatus,
   PetManifest,
   PetRuntimeStatus,
   PetState,
@@ -25,6 +28,24 @@ const BROWSER_DEFAULT_CONFIG: AppConfig = {
   hotkey: "CommandOrControl+Shift+P",
   launchAtLogin: false,
   rules: [
+    {
+      id: "rule-antigravity",
+      name: "Google Antigravity",
+      enabled: true,
+      isCodingApp: true,
+      match: { processName: "Antigravity.exe", titleContains: null },
+      action: { state: "coding", bubbleText: null, sfx: null },
+      priority: 25,
+    },
+    {
+      id: "rule-codex-term",
+      name: "Codex CLI (Terminal)",
+      enabled: true,
+      isCodingApp: true,
+      match: { processName: "*", titleContains: "codex" },
+      action: { state: "coding", bubbleText: null, sfx: null },
+      priority: 22,
+    },
     {
       id: "rule-vscode",
       name: "VS Code",
@@ -51,6 +72,41 @@ const BROWSER_DEFAULT_CONFIG: AppConfig = {
       match: { processName: "WindowsTerminal.exe", titleContains: null },
       action: { state: "coding", bubbleText: null, sfx: null },
       priority: 15,
+    },
+  ],
+  customAgents: [
+    {
+      id: "agent-antigravity",
+      name: "Antigravity",
+      sourceKey: "antigravity",
+      enabled: true,
+      thinkingState: "thinking",
+      doneState: "celebrate",
+      errorState: "error",
+      approvalState: "talk",
+      bubblePrefix: "[Antigravity]",
+    },
+    {
+      id: "agent-codex",
+      name: "OpenAI Codex",
+      sourceKey: "codex",
+      enabled: true,
+      thinkingState: "thinking",
+      doneState: "celebrate",
+      errorState: "error",
+      approvalState: "talk",
+      bubblePrefix: "[Codex]",
+    },
+    {
+      id: "agent-claude",
+      name: "Claude Code",
+      sourceKey: "claude-code",
+      enabled: true,
+      thinkingState: "thinking",
+      doneState: "celebrate",
+      errorState: "error",
+      approvalState: "talk",
+      bubblePrefix: "[Claude]",
     },
   ],
   blacklist: ["1Password.exe", "KeePassXC.exe", "Bitwarden.exe", "Incognito"],
@@ -113,6 +169,69 @@ const BROWSER_BUILTIN_PET: PetSummary = {
   },
 };
 
+const BROWSER_INTEGRATIONS: IntegrationStatus[] = [
+  {
+    id: "antigravity",
+    name: "Google Antigravity (IDE & CLI)",
+    category: "IDE + Agent",
+    description: "Binds Antigravity.exe + lifecycle hooks in ~/.gemini/config/hooks.json.",
+    detected: true,
+    connected: false,
+    configPath: "~/.gemini/config/hooks.json",
+    defaultProcess: "Antigravity.exe",
+    defaultTitleHint: "Antigravity",
+    defaultState: "coding",
+  },
+  {
+    id: "codex",
+    name: "OpenAI Codex CLI",
+    category: "CLI Agent",
+    description: "Installs Codex notify hook in ~/.codex/config.toml.",
+    detected: true,
+    connected: false,
+    configPath: "~/.codex/config.toml",
+    defaultProcess: "WindowsTerminal.exe",
+    defaultTitleHint: "codex",
+    defaultState: "coding",
+  },
+  {
+    id: "claude_code",
+    name: "Claude Code",
+    category: "CLI Agent",
+    description: "Installs UserPromptSubmit, Stop, and Notification hooks.",
+    detected: true,
+    connected: false,
+    configPath: "~/.claude/settings.json",
+    defaultProcess: "WindowsTerminal.exe",
+    defaultTitleHint: "claude",
+    defaultState: "coding",
+  },
+  {
+    id: "cursor",
+    name: "Cursor (IDE & CLI)",
+    category: "IDE + Agent",
+    description: "Installs beforeSubmitPrompt & stop hooks in ~/.cursor/hooks.json.",
+    detected: false,
+    connected: false,
+    configPath: "~/.cursor/hooks.json",
+    defaultProcess: "Cursor.exe",
+    defaultTitleHint: null,
+    defaultState: "coding",
+  },
+  {
+    id: "gemini_cli",
+    name: "Gemini CLI",
+    category: "CLI Agent",
+    description: "Installs BeforeAgent, AfterAgent & Notification hooks.",
+    detected: false,
+    connected: false,
+    configPath: "~/.gemini/settings.json",
+    defaultProcess: "WindowsTerminal.exe",
+    defaultTitleHint: "gemini",
+    defaultState: "coding",
+  },
+];
+
 export const api = {
   async getConfig(): Promise<AppConfig> {
     if (!isTauriRuntime()) return structuredClone(BROWSER_DEFAULT_CONFIG);
@@ -131,7 +250,7 @@ export const api = {
         bubbleText: "Preview mode active!",
         playChime: false,
         chimeKind: null,
-        activeApp: "Code.exe",
+        activeApp: "Antigravity.exe",
         dndActive: false,
         codingStreakSecs: 420,
       };
@@ -142,12 +261,79 @@ export const api = {
   async listRunningApps(): Promise<RunningAppInfo[]> {
     if (!isTauriRuntime()) {
       return [
-        { processName: "Code.exe", windowTitle: "pet-for-vibecoder-sanity — Visual Studio Code" },
+        { processName: "Antigravity.exe", windowTitle: "pet-for-vibecoder-sanity — Google Antigravity" },
+        { processName: "Code.exe", windowTitle: "Visual Studio Code" },
         { processName: "Cursor.exe", windowTitle: "Cursor IDE" },
-        { processName: "WindowsTerminal.exe", windowTitle: "PowerShell 7" },
+        { processName: "WindowsTerminal.exe", windowTitle: "codex — PowerShell 7" },
       ];
     }
     return invoke<RunningAppInfo[]>("list_running_apps");
+  },
+
+  async captureWindowAfterDelay(delaySecs = 3): Promise<ActiveWindowInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        processName: "Antigravity.exe",
+        windowTitle: "Google Antigravity IDE",
+        isFullscreen: false,
+      };
+    }
+    return invoke<ActiveWindowInfo>("capture_window_after_delay", { delaySecs });
+  },
+
+  async detectIntegrations(): Promise<IntegrationStatus[]> {
+    if (!isTauriRuntime()) return structuredClone(BROWSER_INTEGRATIONS);
+    return invoke<IntegrationStatus[]>("detect_ai_integrations");
+  },
+
+  async connectIntegration(integrationId: string): Promise<IntegrationActionResult> {
+    if (!isTauriRuntime()) {
+      return {
+        id: integrationId,
+        connected: true,
+        message: `Connected ${integrationId} (preview)`,
+        configPath: "~/.vibepet",
+        helperScript: "~/.vibepet/notify.ps1",
+      };
+    }
+    return invoke<IntegrationActionResult>("connect_ai_integration", { integrationId });
+  },
+
+  async disconnectIntegration(integrationId: string): Promise<IntegrationActionResult> {
+    if (!isTauriRuntime()) {
+      return {
+        id: integrationId,
+        connected: false,
+        message: `Disconnected ${integrationId} (preview)`,
+        configPath: "~/.vibepet",
+        helperScript: "",
+      };
+    }
+    return invoke<IntegrationActionResult>("disconnect_ai_integration", { integrationId });
+  },
+
+  async connectAllDetected(): Promise<IntegrationActionResult[]> {
+    if (!isTauriRuntime()) {
+      return BROWSER_INTEGRATIONS.filter((i) => i.detected).map((i) => ({
+        id: i.id,
+        connected: true,
+        message: `Connected ${i.name}`,
+        configPath: i.configPath,
+        helperScript: "~/.vibepet/notify.ps1",
+      }));
+    }
+    return invoke<IntegrationActionResult[]>("connect_all_detected_integrations");
+  },
+
+  async getCustomAgentCommand(
+    sourceKey: string,
+    event: string,
+    message: string,
+  ): Promise<string> {
+    if (!isTauriRuntime()) {
+      return `powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\\.vibepet\\notify.ps1" -Source "${sourceKey}" -Event "${event}" -Message "${message}"`;
+    }
+    return invoke<string>("get_custom_agent_command", { sourceKey, event, message });
   },
 
   async listPets(): Promise<PetSummary[]> {

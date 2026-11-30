@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod config;
+pub mod integrations;
 pub mod models;
 pub mod os;
 pub mod petpack;
@@ -8,9 +9,11 @@ pub mod sanity;
 pub mod webhook;
 
 use ai::AiBudgetGuard;
+use integrations::{IntegrationActionResult, IntegrationStatus};
 use models::{
-    ActiveWindowInfo, AiProvider, AppConfig, ChatMessage, ChatResponse, PetManifest,
-    PetRuntimeStatus, PetState, PetSummary, RunningAppInfo, WebhookEventPayload,
+    ActiveWindowInfo, AiProvider, AppConfig, BindingRule, ChatMessage, ChatResponse, PetManifest,
+    PetRuntimeStatus, PetState, PetSummary, RuleAction, RuleMatch, RunningAppInfo,
+    WebhookEventPayload,
 };
 use os::OsPlatformAdapter;
 use sanity::SanityTracker;
@@ -288,8 +291,162 @@ fn get_hook_presets(state: State<AppState>) -> HookPresets {
 #[tauri::command]
 fn install_claude_hooks(state: State<AppState>) -> Result<String, String> {
     let cfg = state.config.read().map(|c| c.webhook.clone()).unwrap_or_default();
-    let path = webhook::claude_settings_default_path();
-    webhook::install_claude_code_hooks_at(&path, cfg.port, cfg.auth_token.as_deref())
+    let home = integrations::home_dir_or_fallback();
+    let res = integrations::connect_integration_at(
+        &home,
+        "claude_code",
+        cfg.port,
+        cfg.auth_token.as_deref(),
+    )?;
+    Ok(res.config_path)
+}
+
+#[tauri::command]
+fn detect_ai_integrations() -> Vec<IntegrationStatus> {
+    let home = integrations::home_dir_or_fallback();
+    integrations::detect_integrations(&home)
+}
+
+fn ensure_rule_for_integration(
+    app: &AppHandle,
+    state: &State<AppState>,
+    info: &IntegrationStatus,
+) {
+    let Some(proc_name) = info.default_process.as_ref() else {
+        return;
+    };
+    if let Ok(mut cfg) = state.config.write() {
+        let already = cfg.rules.iter().any(|r| {
+            r.match_same_target(proc_name, info.default_title_hint.as_deref())
+        });
+        if !already {
+            cfg.rules.insert(
+                0,
+                BindingRule {
+                    id: format!("rule-auto-{}", info.id),
+                    name: info.name.clone(),
+                    enabled: true,
+                    is_coding_app: true,
+                    r#match: RuleMatch {
+                        process_name: proc_name.clone(),
+                        title_contains: info.default_title_hint.clone(),
+                    },
+                    action: RuleAction {
+                        state: info.default_state,
+                        bubble_text: None,
+                        sfx: None,
+                    },
+                    priority: 26,
+                },
+            );
+            let _ = config::save_config(&state.data_dir, &cfg);
+            let _ = app.emit("config-updated", &*cfg);
+        }
+    }
+}
+
+trait RuleMatchExt {
+    fn match_same_target(&self, proc_name: &str, title_hint: Option<&str>) -> bool;
+}
+
+impl RuleMatchExt for BindingRule {
+    fn match_same_target(&self, proc_name: &str, title_hint: Option<&str>) -> bool {
+        let p_eq = self.r#match.process_name.eq_ignore_ascii_case(proc_name);
+        let t_eq = match (&self.r#match.title_contains, title_hint) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        p_eq && t_eq
+    }
+}
+
+#[tauri::command]
+fn connect_ai_integration(
+    app: AppHandle,
+    state: State<AppState>,
+    integration_id: String,
+) -> Result<IntegrationActionResult, String> {
+    let cfg = state.config.read().map(|c| c.webhook.clone()).unwrap_or_default();
+    let home = integrations::home_dir_or_fallback();
+    let res = integrations::connect_integration_at(
+        &home,
+        &integration_id,
+        cfg.port,
+        cfg.auth_token.as_deref(),
+    )?;
+    if let Some(info) = integrations::detect_integrations(&home)
+        .into_iter()
+        .find(|i| i.id == integration_id)
+    {
+        ensure_rule_for_integration(&app, &state, &info);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn disconnect_ai_integration(integration_id: String) -> Result<IntegrationActionResult, String> {
+    let home = integrations::home_dir_or_fallback();
+    integrations::disconnect_integration_at(&home, &integration_id)
+}
+
+#[tauri::command]
+fn connect_all_detected_integrations(
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<Vec<IntegrationActionResult>, String> {
+    let cfg = state.config.read().map(|c| c.webhook.clone()).unwrap_or_default();
+    let home = integrations::home_dir_or_fallback();
+    let detected = integrations::detect_integrations(&home);
+    let mut results = Vec::new();
+    for item in detected.into_iter().filter(|i| i.detected) {
+        if let Ok(res) = integrations::connect_integration_at(
+            &home,
+            &item.id,
+            cfg.port,
+            cfg.auth_token.as_deref(),
+        ) {
+            ensure_rule_for_integration(&app, &state, &item);
+            results.push(res);
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+async fn capture_window_after_delay(
+    state: State<'_, AppState>,
+    delay_secs: u64,
+) -> Result<ActiveWindowInfo, String> {
+    let secs = delay_secs.clamp(1, 10);
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    if let Some(win) = state.os_adapter.current_active_window() {
+        return Ok(win);
+    }
+    // Fallback for non-Windows dev preview
+    Ok(ActiveWindowInfo {
+        process_name: "Antigravity.exe".into(),
+        window_title: "Google Antigravity IDE (Captured Preview)".into(),
+        is_fullscreen: false,
+    })
+}
+
+#[tauri::command]
+fn get_custom_agent_command(
+    state: State<AppState>,
+    source_key: String,
+    event: String,
+    message: String,
+) -> Result<String, String> {
+    let cfg = state.config.read().map(|c| c.webhook.clone()).unwrap_or_default();
+    let home = integrations::home_dir_or_fallback();
+    integrations::ensure_helper_scripts(&home, cfg.port, cfg.auth_token.as_deref())?;
+    Ok(integrations::build_custom_agent_command(
+        &home,
+        &source_key,
+        &event,
+        &message,
+    ))
 }
 
 #[tauri::command]
@@ -439,7 +596,7 @@ fn spawn_background_loops(
             };
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
             let manifest = active_manifest(&state.data_dir, &cfg.active_pet_id);
-            let eval = rules::evaluate_webhook_event(&payload);
+            let eval = rules::evaluate_webhook_event(&payload, &cfg.custom_agents);
 
             if let Ok(mut rt) = state.runtime.lock() {
                 let is_fs = rt
@@ -582,8 +739,11 @@ pub fn run() {
                 }
             }
 
-            // Hide Control Hub on window close (stays in system tray)
+            // Hide Control Hub on window close (stays in system tray); on returning launches start silently in tray
             if let Some(hub) = handle.get_webview_window("hub") {
+                if initial_config.onboarding_completed {
+                    let _ = hub.hide();
+                }
                 let hub_clone = hub.clone();
                 hub.on_window_event(move |ev| {
                     if let WindowEvent::CloseRequested { api, .. } = ev {
@@ -613,6 +773,12 @@ pub fn run() {
             chat_with_pet,
             get_hook_presets,
             install_claude_hooks,
+            detect_ai_integrations,
+            connect_ai_integration,
+            disconnect_ai_integration,
+            connect_all_detected_integrations,
+            capture_window_after_delay,
+            get_custom_agent_command,
             trigger_test_webhook,
             trigger_manual_state,
             reset_coding_streak,

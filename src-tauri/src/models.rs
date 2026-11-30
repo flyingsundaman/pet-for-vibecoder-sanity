@@ -183,6 +183,20 @@ impl Default for WebhookConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAgentBinding {
+    pub id: String,
+    pub name: String,
+    pub source_key: String,
+    pub enabled: bool,
+    pub thinking_state: PetState,
+    pub done_state: PetState,
+    pub error_state: PetState,
+    pub approval_state: PetState,
+    pub bubble_prefix: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -193,6 +207,8 @@ pub struct AppConfig {
     pub hotkey: String,
     pub launch_at_login: bool,
     pub rules: Vec<BindingRule>,
+    #[serde(default = "default_custom_agents")]
+    pub custom_agents: Vec<CustomAgentBinding>,
     pub blacklist: Vec<String>,
     pub ai: AiConfig,
     pub sanity: SanityConfig,
@@ -209,6 +225,7 @@ impl Default for AppConfig {
             hotkey: "CommandOrControl+Shift+P".to_string(),
             launch_at_login: false,
             rules: default_binding_rules(),
+            custom_agents: default_custom_agents(),
             blacklist: default_blacklist(),
             ai: AiConfig::default(),
             sanity: SanityConfig::default(),
@@ -217,8 +234,78 @@ impl Default for AppConfig {
     }
 }
 
+pub fn default_custom_agents() -> Vec<CustomAgentBinding> {
+    vec![
+        CustomAgentBinding {
+            id: "agent-antigravity".into(),
+            name: "Antigravity".into(),
+            source_key: "antigravity".into(),
+            enabled: true,
+            thinking_state: PetState::Thinking,
+            done_state: PetState::Celebrate,
+            error_state: PetState::Error,
+            approval_state: PetState::Talk,
+            bubble_prefix: Some("[Antigravity]".into()),
+        },
+        CustomAgentBinding {
+            id: "agent-codex".into(),
+            name: "OpenAI Codex".into(),
+            source_key: "codex".into(),
+            enabled: true,
+            thinking_state: PetState::Thinking,
+            done_state: PetState::Celebrate,
+            error_state: PetState::Error,
+            approval_state: PetState::Talk,
+            bubble_prefix: Some("[Codex]".into()),
+        },
+        CustomAgentBinding {
+            id: "agent-claude".into(),
+            name: "Claude Code".into(),
+            source_key: "claude-code".into(),
+            enabled: true,
+            thinking_state: PetState::Thinking,
+            done_state: PetState::Celebrate,
+            error_state: PetState::Error,
+            approval_state: PetState::Talk,
+            bubble_prefix: Some("[Claude]".into()),
+        },
+    ]
+}
+
 pub fn default_binding_rules() -> Vec<BindingRule> {
     vec![
+        BindingRule {
+            id: "rule-antigravity".into(),
+            name: "Google Antigravity".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "Antigravity.exe".into(),
+                title_contains: None,
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 25,
+        },
+        BindingRule {
+            id: "rule-codex-term".into(),
+            name: "Codex CLI (Terminal)".into(),
+            enabled: true,
+            is_coding_app: true,
+            r#match: RuleMatch {
+                process_name: "*".into(),
+                title_contains: Some("codex".into()),
+            },
+            action: RuleAction {
+                state: PetState::Coding,
+                bubble_text: None,
+                sfx: None,
+            },
+            priority: 22,
+        },
         BindingRule {
             id: "rule-vscode".into(),
             name: "VS Code".into(),

@@ -22,15 +22,15 @@ import { SanityTab } from "./SanityTab";
 type HubTab = "bindings" | "hooks" | "studio" | "ai" | "sanity";
 
 const NAV_ITEMS: { id: HubTab; label: string; icon: React.ReactNode }[] = [
+  { id: "hooks", label: "AI Agents & Hooks", icon: <Webhook className="h-4 w-4" /> },
   { id: "bindings", label: "App Bindings", icon: <Layers className="h-4 w-4" /> },
-  { id: "hooks", label: "Agent Hooks", icon: <Webhook className="h-4 w-4" /> },
   { id: "studio", label: "Pet Studio", icon: <Palette className="h-4 w-4" /> },
   { id: "ai", label: "AI Pet (BYOK)", icon: <Bot className="h-4 w-4" /> },
   { id: "sanity", label: "Sanity & Flow", icon: <HeartPulse className="h-4 w-4" /> },
 ];
 
 export function HubApp() {
-  const [tab, setTab] = useState<HubTab>("bindings");
+  const [tab, setTab] = useState<HubTab>("hooks");
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [pets, setPets] = useState<PetSummary[]>([]);
   const [status, setStatus] = useState<PetRuntimeStatus>({
@@ -99,7 +99,6 @@ export function HubApp() {
           config={config}
           pets={pets}
           onFinish={handleSaveConfig}
-          onInstallClaudeHooks={() => api.installClaudeHooks()}
         />
       )}
 
@@ -218,7 +217,7 @@ export function HubApp() {
               {NAV_ITEMS.find((i) => i.id === tab)?.label}
             </h1>
             <p className="mt-1 text-xs text-[#848ea6]">
-              Open-source local-first desktop pet for vibecoder sanity · v0.1.0
+              Open-source local-first desktop pet for vibecoder sanity · v0.2.0
             </p>
           </header>
 

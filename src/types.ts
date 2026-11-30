@@ -107,6 +107,18 @@ export interface WebhookConfig {
   authToken: string | null;
 }
 
+export interface CustomAgentBinding {
+  id: string;
+  name: string;
+  sourceKey: string;
+  enabled: boolean;
+  thinkingState: PetState;
+  doneState: PetState;
+  errorState: PetState;
+  approvalState: PetState;
+  bubblePrefix: string | null;
+}
+
 export interface AppConfig {
   onboardingCompleted: boolean;
   activePetId: string;
@@ -115,15 +127,43 @@ export interface AppConfig {
   hotkey: string;
   launchAtLogin: boolean;
   rules: BindingRule[];
+  customAgents: CustomAgentBinding[];
   blacklist: string[];
   ai: AiConfig;
   sanity: SanityConfig;
   webhook: WebhookConfig;
 }
 
+export interface ActiveWindowInfo {
+  processName: string;
+  windowTitle: string;
+  isFullscreen: boolean;
+}
+
 export interface RunningAppInfo {
   processName: string;
   windowTitle: string;
+}
+
+export interface IntegrationStatus {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  detected: boolean;
+  connected: boolean;
+  configPath: string;
+  defaultProcess: string | null;
+  defaultTitleHint: string | null;
+  defaultState: PetState;
+}
+
+export interface IntegrationActionResult {
+  id: string;
+  connected: boolean;
+  message: string;
+  configPath: string;
+  helperScript: string;
 }
 
 export interface PetRuntimeStatus {
