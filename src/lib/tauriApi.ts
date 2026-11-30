@@ -565,15 +565,15 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.4.0";
+    if (!isTauriRuntime()) return "0.4.1";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        currentVersion: "0.4.0",
-        latestVersion: "0.4.0",
+        currentVersion: "0.4.1",
+        latestVersion: "0.4.1",
         updateAvailable: false,
         releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
         releaseNotes: "",

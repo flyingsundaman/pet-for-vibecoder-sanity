@@ -1,36 +1,64 @@
-# VibePet 1-Line Windows Installer
+# VibePet 1-Line Windows Installer (Rate-limit-free via github.com web releases)
 # Usage: irm https://raw.githubusercontent.com/flyingsundaman/pet-for-vibecoder-sanity/main/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
 $Repo = "flyingsundaman/pet-for-vibecoder-sanity"
 
 Write-Host ""
 Write-Host "  VibePet Installer (Windows)" -ForegroundColor Green
-Write-Host "  Fetching latest release from github.com/$Repo ..." -ForegroundColor DarkGray
+Write-Host "  Resolving latest release from github.com/$Repo ..." -ForegroundColor DarkGray
 
-$Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "VibePet-Installer" }
-$Asset = $Release.assets | Where-Object { $_.name -like "*-setup.exe" } | Select-Object -First 1
+$Tag = $null
 
-if (-not $Asset) {
-    $Asset = $Release.assets | Where-Object { $_.name -like "*.msi" } | Select-Object -First 1
+# 1. Primary: github.com web JSON endpoint (no api.github.com 60/hr shared-IP rate limit)
+try {
+    $Latest = Invoke-RestMethod -Uri "https://github.com/$Repo/releases/latest" -Headers @{
+        "Accept"     = "application/json"
+        "User-Agent" = "VibePet-Installer"
+    }
+    if ($Latest -and $Latest.tag_name) {
+        $Tag = [string]$Latest.tag_name
+    }
+} catch {
+    $Tag = $null
 }
-if (-not $Asset) {
-    throw "No Windows installer asset found in latest release ($($Release.tag_name))."
+
+# 2. Fallback: follow HTTP 302 redirect Location (/releases/tag/vX.Y.Z)
+if (-not $Tag) {
+    $Req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $Req.Method = "HEAD"
+    $Req.AllowAutoRedirect = $true
+    $Req.UserAgent = "VibePet-Installer"
+    $Resp = $Req.GetResponse()
+    try {
+        $FinalUrl = $Resp.ResponseUri.AbsoluteUri
+        if ($FinalUrl -match "/releases/tag/([^/?#]+)") {
+            $Tag = $Matches[1]
+        }
+    } finally {
+        $Resp.Close()
+    }
 }
 
-$TempFile = Join-Path $env:TEMP $Asset.name
-Write-Host "  Downloading $($Asset.name) ($($Release.tag_name))..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $TempFile
+if (-not $Tag) {
+    throw "Unable to determine latest VibePet release tag from github.com/$Repo."
+}
+
+$Version = $Tag.TrimStart("v", "V")
+$AssetName = "VibePet_${Version}_x64-setup.exe"
+$DownloadUrl = "https://github.com/$Repo/releases/download/$Tag/$AssetName"
+$TempFile = Join-Path $env:TEMP $AssetName
+
+Write-Host "  Downloading $AssetName ($Tag)..." -ForegroundColor Cyan
+Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempFile -UseBasicParsing -Headers @{ "User-Agent" = "VibePet-Installer" }
 
 Write-Host "  Installing VibePet..." -ForegroundColor Cyan
 Get-Process -Name "VibePet" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 400
-if ($Asset.name -like "*.exe") {
-    # NSIS silent current-user install (no admin prompt)
-    Start-Process -FilePath $TempFile -ArgumentList "/S" -Wait
-} else {
-    Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$TempFile`" /passive" -Wait
-}
+Start-Process -FilePath $TempFile -ArgumentList "/S" -Wait
 
 # Launch VibePet right after install
 $InstalledExe = Join-Path $env:LOCALAPPDATA "VibePet\VibePet.exe"
@@ -42,5 +70,5 @@ if (Test-Path $InstalledExe) {
 }
 
 Remove-Item -Path $TempFile -ErrorAction SilentlyContinue
-Write-Host "  Done! Press Ctrl+Shift+P anytime to chat with Byte." -ForegroundColor DarkGray
+Write-Host "  Done! Press Ctrl+Shift+P anytime to chat with your pet." -ForegroundColor DarkGray
 Write-Host ""

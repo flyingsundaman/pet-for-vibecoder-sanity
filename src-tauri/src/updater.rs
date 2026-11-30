@@ -34,19 +34,31 @@ pub struct UpdateProgressEvent {
 }
 
 #[derive(Debug, Deserialize)]
-struct GithubRelease {
+struct GithubWebRelease {
     tag_name: String,
-    html_url: String,
-    body: Option<String>,
-    assets: Vec<GithubAsset>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GithubAsset {
+struct GithubApiRelease {
+    tag_name: String,
+    html_url: String,
+    body: Option<String>,
+    assets: Vec<GithubApiAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubApiAsset {
     name: String,
     browser_download_url: String,
     size: u64,
     digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedWebAsset {
+    pub name: String,
+    pub download_url: String,
+    pub sha256: Option<String>,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -80,7 +92,65 @@ pub fn is_trusted_download_url(url: &str) -> bool {
     url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
 }
 
-fn select_windows_installer(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let idx = url.find("/releases/tag/")?;
+    let rest = &url[idx + "/releases/tag/".len()..];
+    let tag = rest.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// Parses GitHub's rate-limit-free `releases/expanded_assets/<tag>` HTML fragment
+/// to find the Windows NSIS `-setup.exe` asset and its paired `sha256:...` digest.
+pub fn parse_windows_asset_from_expanded_html(html: &str, tag: &str) -> Option<ParsedWebAsset> {
+    let href_prefix = format!("/{GITHUB_REPO}/releases/download/{tag}/");
+    let mut fallback_exe: Option<ParsedWebAsset> = None;
+
+    for row in html.split("<li") {
+        let Some(href_pos) = row.find(&href_prefix) else {
+            continue;
+        };
+        let after_prefix = &row[href_pos + href_prefix.len()..];
+        let Some(quote_end) = after_prefix.find('"') else {
+            continue;
+        };
+        let asset_name = after_prefix[..quote_end].trim();
+        let lower = asset_name.to_lowercase();
+        if !lower.ends_with(".exe") {
+            continue;
+        }
+
+        let download_url = format!("https://github.com{href_prefix}{asset_name}");
+        if !is_trusted_download_url(&download_url) {
+            continue;
+        }
+
+        let sha256 = row.find("sha256:").and_then(|pos| {
+            let candidate = row.get(pos..pos + 7 + 64)?;
+            parse_sha256_digest(Some(candidate))
+        });
+
+        let parsed = ParsedWebAsset {
+            name: asset_name.to_string(),
+            download_url,
+            sha256,
+        };
+
+        if lower.ends_with("-setup.exe") {
+            return Some(parsed);
+        }
+        if fallback_exe.is_none() {
+            fallback_exe = Some(parsed);
+        }
+    }
+
+    fallback_exe
+}
+
+fn select_windows_installer(assets: &[GithubApiAsset]) -> Option<&GithubApiAsset> {
     assets
         .iter()
         .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
@@ -120,21 +190,90 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Failed creating HTTP client: {e}"))
 }
 
-pub async fn check_latest_release() -> Result<UpdateInfo, String> {
-    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let client = build_http_client()?;
+/// Primary release check using `github.com` web endpoints (no 60/hr shared-IP `api.github.com` limit).
+async fn check_latest_via_web(client: &reqwest::Client) -> Result<UpdateInfo, String> {
+    let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
     let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
+        .get(&latest_url)
+        .header("Accept", "application/json")
         .send()
         .await
         .map_err(|e| format!("Unable to reach GitHub Releases: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub Releases API returned HTTP {}", resp.status()));
+        return Err(format!("GitHub Releases returned HTTP {}", resp.status()));
     }
 
-    let release: GithubRelease = resp
+    let final_url = resp.url().to_string();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading release response: {e}"))?;
+
+    let tag_name = serde_json::from_str::<GithubWebRelease>(&body_text)
+        .ok()
+        .map(|r| r.tag_name)
+        .or_else(|| extract_tag_from_release_url(&final_url))
+        .ok_or_else(|| "Could not determine latest release tag from GitHub.".to_string())?;
+
+    let latest_clean = tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_version(CURRENT_VERSION, &latest_clean);
+    let release_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}");
+
+    // Fetch expanded_assets HTML fragment to retrieve exact filename & SHA-256 digest (also rate-limit-free)
+    let expanded_url =
+        format!("https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag_name}");
+    let parsed_asset = match client.get(&expanded_url).send().await {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .and_then(|html| parse_windows_asset_from_expanded_html(&html, &tag_name)),
+        _ => None,
+    };
+
+    let (asset_name, download_url, expected_sha256) = match parsed_asset {
+        Some(a) => (Some(a.name), Some(a.download_url), a.sha256),
+        None => {
+            let deterministic_name = format!("VibePet_{latest_clean}_x64-setup.exe");
+            let deterministic_url = format!(
+                "https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/{deterministic_name}"
+            );
+            (Some(deterministic_name), Some(deterministic_url), None)
+        }
+    };
+
+    let can_self_install = cfg!(target_os = "windows") && download_url.is_some();
+
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: latest_clean,
+        update_available,
+        release_url,
+        release_notes: String::new(),
+        asset_name,
+        download_url,
+        asset_size_bytes: None,
+        expected_sha256,
+        can_self_install,
+    })
+}
+
+/// Optional fallback to REST API if `github.com` web HTML/JSON ever fails.
+async fn check_latest_via_api(client: &reqwest::Client) -> Result<UpdateInfo, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Unable to reach GitHub API: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let release: GithubApiRelease = resp
         .json()
         .await
         .map_err(|e| format!("Invalid GitHub Releases JSON: {e}"))?;
@@ -167,6 +306,16 @@ pub async fn check_latest_release() -> Result<UpdateInfo, String> {
         expected_sha256,
         can_self_install,
     })
+}
+
+pub async fn check_latest_release() -> Result<UpdateInfo, String> {
+    let client = build_http_client()?;
+    match check_latest_via_web(&client).await {
+        Ok(info) => Ok(info),
+        Err(web_err) => check_latest_via_api(&client)
+            .await
+            .map_err(|api_err| format!("{web_err} (API fallback: {api_err})")),
+    }
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, percent: Option<u8>, message: impl Into<String>) {
@@ -323,7 +472,6 @@ pub async fn download_and_launch_update(app: &AppHandle) -> Result<String, Strin
 
     spawn_windows_installer_handoff(&update_dir, &installer_path)?;
 
-    // Give IPC response a brief moment to deliver to the webview before quitting so NSIS can replace VibePet.exe
     let app_exit = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
@@ -388,20 +536,20 @@ mod tests {
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_ordering() {
-        assert_eq!(parse_semver("v0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_semver("v0.4.1"), Some((0, 4, 1)));
         assert_eq!(parse_semver("0.3.1"), Some((0, 3, 1)));
-        assert!(is_newer_version("0.3.0", "v0.4.0"));
-        assert!(is_newer_version("0.4.0", "1.0.0"));
-        assert!(!is_newer_version("0.4.0", "v0.4.0"));
-        assert!(!is_newer_version("0.4.0", "0.3.9"));
+        assert!(is_newer_version("0.3.0", "v0.4.1"));
+        assert!(is_newer_version("0.4.0", "v0.4.1"));
+        assert!(!is_newer_version("0.4.1", "v0.4.1"));
+        assert!(!is_newer_version("0.4.1", "0.3.9"));
     }
 
     #[test]
     fn sha256_digest_parsing_validates_hex_length() {
-        let valid = "sha256:87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678";
+        let valid = "sha256:018d80b53b0d3299a7d89179d772fa26896d7b1bd21f4a18626b374d3661fa8e";
         assert_eq!(
             parse_sha256_digest(Some(valid)).as_deref(),
-            Some("87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678")
+            Some("018d80b53b0d3299a7d89179d772fa26896d7b1bd21f4a18626b374d3661fa8e")
         );
         assert_eq!(parse_sha256_digest(Some("sha256:short")), None);
         assert_eq!(parse_sha256_digest(None), None);
@@ -410,30 +558,63 @@ mod tests {
     #[test]
     fn trusted_download_url_blocks_external_hosts() {
         assert!(is_trusted_download_url(
-            "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.0/VibePet_0.4.0_x64-setup.exe"
+            "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.1/VibePet_0.4.1_x64-setup.exe"
         ));
         assert!(!is_trusted_download_url(
-            "https://evil.example.com/VibePet_0.4.0_x64-setup.exe"
+            "https://evil.example.com/VibePet_0.4.1_x64-setup.exe"
         ));
+    }
+
+    #[test]
+    fn extracts_tag_and_asset_with_sha256_from_rate_limit_free_web_html() {
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/tag/v0.4.1"
+            )
+            .as_deref(),
+            Some("v0.4.1")
+        );
+
+        let sample_html = r#"
+        <li class="Box-row">
+          <a href="/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.1/VibePet_0.4.1_x64_en-US.msi">msi</a>
+          <span>sha256:f62de4ab2eb1699c850b838663af96c8687ca913141ff0d1d641f23245c77c1f</span>
+        </li>
+        <li class="Box-row">
+          <a href="/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.1/VibePet_0.4.1_x64-setup.exe">exe</a>
+          <span class="Truncate-text">sha256:018d80b53b0d3299a7d89179d772fa26896d7b1bd21f4a18626b374d3661fa8e</span>
+        </li>
+        "#;
+
+        let parsed = parse_windows_asset_from_expanded_html(sample_html, "v0.4.1").unwrap();
+        assert_eq!(parsed.name, "VibePet_0.4.1_x64-setup.exe");
+        assert_eq!(
+            parsed.download_url,
+            "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.1/VibePet_0.4.1_x64-setup.exe"
+        );
+        assert_eq!(
+            parsed.sha256.as_deref(),
+            Some("018d80b53b0d3299a7d89179d772fa26896d7b1bd21f4a18626b374d3661fa8e")
+        );
     }
 
     #[test]
     fn prefers_nsis_setup_exe_over_msi() {
         let assets = vec![
-            GithubAsset {
-                name: "VibePet_0.4.0_x64_en-US.msi".into(),
-                browser_download_url: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.0/VibePet_0.4.0_x64_en-US.msi".into(),
+            GithubApiAsset {
+                name: "VibePet_0.4.1_x64_en-US.msi".into(),
+                browser_download_url: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.1/VibePet_0.4.1_x64_en-US.msi".into(),
                 size: 5600000,
                 digest: None,
             },
-            GithubAsset {
-                name: "VibePet_0.4.0_x64-setup.exe".into(),
-                browser_download_url: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.0/VibePet_0.4.0_x64-setup.exe".into(),
+            GithubApiAsset {
+                name: "VibePet_0.4.1_x64-setup.exe".into(),
+                browser_download_url: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/download/v0.4.1/VibePet_0.4.1_x64-setup.exe".into(),
                 size: 3940000,
-                digest: Some("sha256:87674fae705bf485b454224e00c940749e7a876ffa9c7f229aa70cfb1567d678".into()),
+                digest: Some("sha256:018d80b53b0d3299a7d89179d772fa26896d7b1bd21f4a18626b374d3661fa8e".into()),
             },
         ];
         let picked = select_windows_installer(&assets).unwrap();
-        assert_eq!(picked.name, "VibePet_0.4.0_x64-setup.exe");
+        assert_eq!(picked.name, "VibePet_0.4.1_x64-setup.exe");
     }
 }
