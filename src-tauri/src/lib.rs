@@ -11,21 +11,26 @@ pub mod webhook;
 use ai::AiBudgetGuard;
 use integrations::{IntegrationActionResult, IntegrationStatus};
 use models::{
-    ActiveWindowInfo, AiProvider, AppConfig, BindingRule, ChatMessage, ChatResponse, PetManifest,
-    PetRuntimeStatus, PetState, PetSummary, RuleAction, RuleMatch, RunningAppInfo,
+    ActivePetSlot, ActiveWindowInfo, AiProvider, AppConfig, BindingRule, ChatMessage, ChatResponse,
+    PetManifest, PetRuntimeStatus, PetState, PetSummary, RuleAction, RuleMatch, RunningAppInfo,
     WebhookEventPayload,
 };
 use os::OsPlatformAdapter;
 use sanity::SanityTracker;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::mpsc;
 use webhook::{HookPresets, WebhookServerState};
+
+const MAX_ACTIVE_PETS: usize = 6;
 
 pub struct RuntimeMemory {
     pub current_window: Option<ActiveWindowInfo>,
@@ -33,26 +38,35 @@ pub struct RuntimeMemory {
     pub is_blacklisted: bool,
     pub last_event_text: Option<String>,
     pub status: PetRuntimeStatus,
+    pub instance_statuses: HashMap<String, PetRuntimeStatus>,
     pub sanity: SanityTracker,
     pub ai_guard: AiBudgetGuard,
 }
 
+fn default_status_for(instance_id: &str) -> PetRuntimeStatus {
+    PetRuntimeStatus {
+        instance_id: instance_id.to_string(),
+        state: PetState::Idle,
+        bubble_text: None,
+        play_chime: false,
+        chime_kind: None,
+        active_app: None,
+        dnd_active: false,
+        coding_streak_secs: 0,
+    }
+}
+
 impl Default for RuntimeMemory {
     fn default() -> Self {
+        let mut map = HashMap::new();
+        map.insert("primary".to_string(), default_status_for("primary"));
         Self {
             current_window: None,
             is_coding_app: false,
             is_blacklisted: false,
             last_event_text: None,
-            status: PetRuntimeStatus {
-                state: PetState::Idle,
-                bubble_text: None,
-                play_chime: false,
-                chime_kind: None,
-                active_app: None,
-                dnd_active: false,
-                coding_streak_secs: 0,
-            },
+            status: default_status_for("primary"),
+            instance_statuses: map,
             sanity: SanityTracker::new(),
             ai_guard: AiBudgetGuard::new(),
         }
@@ -68,16 +82,100 @@ pub struct AppState {
     pub webhook_tx: mpsc::UnboundedSender<WebhookEventPayload>,
 }
 
-fn active_manifest(data_dir: &PathBuf, active_id: &str) -> PetManifest {
+fn active_manifest(data_dir: &PathBuf, pet_id: &str) -> PetManifest {
     petpack::list_pets(data_dir)
         .into_iter()
-        .find(|p| p.id == active_id)
+        .find(|p| p.id == pet_id)
         .map(|p| p.manifest)
         .unwrap_or_else(petpack::builtin_default_manifest)
 }
 
+fn effective_slots(cfg: &AppConfig) -> Vec<ActivePetSlot> {
+    if cfg.active_pets.is_empty() {
+        return vec![ActivePetSlot {
+            instance_id: "primary".into(),
+            pet_id: cfg.active_pet_id.clone(),
+            label: "Primary Pet".into(),
+            scale: cfg.pet_scale,
+            bound_source: "all".into(),
+            enabled: true,
+        }];
+    }
+    cfg.active_pets.iter().take(MAX_ACTIVE_PETS).cloned().collect()
+}
+
+fn window_label_for_slot(instance_id: &str) -> String {
+    if instance_id == "primary" {
+        "overlay".to_string()
+    } else {
+        format!("overlay-{instance_id}")
+    }
+}
+
 fn emit_status(app: &AppHandle, status: &PetRuntimeStatus) {
     let _ = app.emit("pet-status-changed", status);
+}
+
+/// Synchronizes Tauri desktop overlay windows to match `cfg.active_pets` & `cfg.overlay_visible`.
+fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
+    let slots = effective_slots(cfg);
+    let mut active_labels: HashSet<String> = HashSet::new();
+
+    // Determine primary monitor size for clean staggered placement above taskbar
+    let monitor_size = app
+        .get_webview_window("overlay")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .map(|m| *m.size());
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let label = window_label_for_slot(&slot.instance_id);
+        let should_show = cfg.overlay_visible && slot.enabled;
+
+        if let Some(win) = app.get_webview_window(&label) {
+            if should_show {
+                let _ = win.show();
+            } else {
+                let _ = win.hide();
+            }
+            active_labels.insert(label);
+            continue;
+        }
+
+        if !should_show {
+            continue;
+        }
+
+        // Dynamically spawn a new transparent frameless overlay window for extra pets!
+        let url_str = format!("index.html#/overlay?instance={}", slot.instance_id);
+        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url_str.into()))
+            .title(format!("VibePet — {}", slot.label))
+            .inner_size(320.0, 340.0)
+            .resizable(false)
+            .transparent(true)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .visible(true);
+
+        if let Ok(win) = builder.build() {
+            if let Some(size) = monitor_size {
+                let x = (size.width as i32 - 360 - (idx as i32 * 175)).max(40);
+                let y = (size.height as i32 - 390).max(40);
+                let _ = win.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(x, y),
+                ));
+            }
+            active_labels.insert(label);
+        }
+    }
+
+    // Close any dynamic `overlay-*` windows whose slot was deleted
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("overlay-") && !active_labels.contains(&label) {
+            let _ = win.close();
+        }
+    }
 }
 
 #[tauri::command]
@@ -89,15 +187,30 @@ fn get_config(state: State<AppState>) -> AppConfig {
 fn save_app_config(
     app: AppHandle,
     state: State<AppState>,
-    new_config: AppConfig,
+    mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
+    // Keep active_pets non-empty and primary synced with active_pet_id / pet_scale
+    if new_config.active_pets.is_empty() {
+        new_config.active_pets = models::default_active_pets();
+    }
+    if new_config.active_pets.len() > MAX_ACTIVE_PETS {
+        new_config.active_pets.truncate(MAX_ACTIVE_PETS);
+    }
+    if let Some(primary) = new_config
+        .active_pets
+        .iter()
+        .find(|s| s.instance_id == "primary")
+    {
+        new_config.active_pet_id = primary.pet_id.clone();
+        new_config.pet_scale = primary.scale;
+    }
+
     config::save_config(&state.data_dir, &new_config)?;
 
     if let Ok(mut tok) = state.webhook_token.write() {
         *tok = new_config.webhook.auth_token.clone();
     }
 
-    // Sync launch-at-login best effort
     let autostart = app.autolaunch();
     if new_config.launch_at_login {
         let _ = autostart.enable();
@@ -105,19 +218,11 @@ fn save_app_config(
         let _ = autostart.disable();
     }
 
-    // Toggle overlay window visibility if needed
-    if let Some(overlay) = app.get_webview_window("overlay") {
-        if new_config.overlay_visible {
-            let _ = overlay.show();
-        } else {
-            let _ = overlay.hide();
-        }
-    }
-
     if let Ok(mut cfg) = state.config.write() {
         *cfg = new_config.clone();
     }
 
+    sync_pet_windows(&app, &new_config);
     let _ = app.emit("config-updated", &new_config);
     Ok(new_config)
 }
@@ -128,15 +233,21 @@ fn get_runtime_status(state: State<AppState>) -> PetRuntimeStatus {
         .runtime
         .lock()
         .map(|r| r.status.clone())
-        .unwrap_or(PetRuntimeStatus {
-            state: PetState::Idle,
-            bubble_text: None,
-            play_chime: false,
-            chime_kind: None,
-            active_app: None,
-            dnd_active: false,
-            coding_streak_secs: 0,
+        .unwrap_or_else(|_| default_status_for("primary"))
+}
+
+#[tauri::command]
+fn get_instance_status(state: State<AppState>, instance_id: String) -> PetRuntimeStatus {
+    state
+        .runtime
+        .lock()
+        .map(|r| {
+            r.instance_statuses
+                .get(&instance_id)
+                .cloned()
+                .unwrap_or_else(|| default_status_for(&instance_id))
         })
+        .unwrap_or_else(|_| default_status_for(&instance_id))
 }
 
 #[tauri::command]
@@ -232,9 +343,16 @@ async fn chat_with_pet(
     app: AppHandle,
     state: State<'_, AppState>,
     history: Vec<ChatMessage>,
+    instance_id: Option<String>,
 ) -> Result<ChatResponse, String> {
+    let target_instance = instance_id.unwrap_or_else(|| "primary".to_string());
     let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-    let manifest = active_manifest(&state.data_dir, &cfg.active_pet_id);
+    let pet_id = effective_slots(&cfg)
+        .into_iter()
+        .find(|s| s.instance_id == target_instance)
+        .map(|s| s.pet_id)
+        .unwrap_or_else(|| cfg.active_pet_id.clone());
+    let manifest = active_manifest(&state.data_dir, &pet_id);
 
     let (active_app, last_event, blacklisted) = {
         let rt = state.runtime.lock().map_err(|_| "Runtime lock poisoned")?;
@@ -245,16 +363,22 @@ async fn chat_with_pet(
         )
     };
 
-    // Show thinking state immediately
     {
         if let Ok(mut rt) = state.runtime.lock() {
-            rt.status.state = PetState::Thinking;
-            rt.status.play_chime = false;
-            emit_status(&app, &rt.status);
+            let entry = rt
+                .instance_statuses
+                .entry(target_instance.clone())
+                .or_insert_with(|| default_status_for(&target_instance));
+            entry.state = PetState::Thinking;
+            entry.play_chime = false;
+            let snapshot = entry.clone();
+            if target_instance == "primary" {
+                rt.status = snapshot.clone();
+            }
+            emit_status(&app, &snapshot);
         }
     }
 
-    // Use a temporary guard clone or take/restore around await to avoid holding Mutex across await
     let mut local_guard = {
         let mut rt = state.runtime.lock().map_err(|_| "Runtime lock poisoned")?;
         std::mem::take(&mut rt.ai_guard)
@@ -273,10 +397,18 @@ async fn chat_with_pet(
 
     if let Ok(mut rt) = state.runtime.lock() {
         rt.ai_guard = local_guard;
-        rt.status.state = PetState::Talk;
-        rt.status.bubble_text = Some(response.reply.clone());
-        rt.status.play_chime = false;
-        emit_status(&app, &rt.status);
+        let entry = rt
+            .instance_statuses
+            .entry(target_instance.clone())
+            .or_insert_with(|| default_status_for(&target_instance));
+        entry.state = PetState::Talk;
+        entry.bubble_text = Some(response.reply.clone());
+        entry.play_chime = false;
+        let snapshot = entry.clone();
+        if target_instance == "primary" {
+            rt.status = snapshot.clone();
+        }
+        emit_status(&app, &snapshot);
     }
 
     Ok(response)
@@ -423,7 +555,6 @@ async fn capture_window_after_delay(
     if let Some(win) = state.os_adapter.current_active_window() {
         return Ok(win);
     }
-    // Fallback for non-Windows dev preview
     Ok(ActiveWindowInfo {
         process_name: "Antigravity.exe".into(),
         window_title: "Google Antigravity IDE (Captured Preview)".into(),
@@ -463,13 +594,23 @@ fn trigger_manual_state(
     state: State<AppState>,
     pet_state: PetState,
     bubble_text: Option<String>,
+    instance_id: Option<String>,
 ) -> Result<(), String> {
+    let target = instance_id.unwrap_or_else(|| "primary".to_string());
     let mut rt = state.runtime.lock().map_err(|_| "Runtime lock poisoned")?;
-    rt.status.state = pet_state;
-    rt.status.bubble_text = bubble_text;
-    rt.status.play_chime = false;
-    rt.status.chime_kind = None;
-    emit_status(&app, &rt.status);
+    let entry = rt
+        .instance_statuses
+        .entry(target.clone())
+        .or_insert_with(|| default_status_for(&target));
+    entry.state = pet_state;
+    entry.bubble_text = bubble_text;
+    entry.play_chime = false;
+    entry.chime_kind = None;
+    let snapshot = entry.clone();
+    if target == "primary" {
+        rt.status = snapshot.clone();
+    }
+    emit_status(&app, &snapshot);
     Ok(())
 }
 
@@ -478,6 +619,9 @@ fn reset_coding_streak(app: AppHandle, state: State<AppState>) -> Result<(), Str
     let mut rt = state.runtime.lock().map_err(|_| "Runtime lock poisoned")?;
     rt.sanity.reset_streak();
     rt.status.coding_streak_secs = 0;
+    for st in rt.instance_statuses.values_mut() {
+        st.coding_streak_secs = 0;
+    }
     emit_status(&app, &rt.status);
     Ok(())
 }
@@ -493,7 +637,7 @@ fn open_hub_window(app: AppHandle) {
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_hub = MenuItem::with_id(app, "show_hub", "Open Control Hub", true, None::<&str>)?;
-    let toggle_pet = MenuItem::with_id(app, "toggle_pet", "Toggle Pet Overlay", true, None::<&str>)?;
+    let toggle_pet = MenuItem::with_id(app, "toggle_pet", "Toggle All Pets", true, None::<&str>)?;
     let toggle_dnd = MenuItem::with_id(app, "toggle_dnd", "Toggle Do Not Disturb", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit VibePet", true, None::<&str>)?;
 
@@ -501,16 +645,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("VibePet — Vibecoder Companion")
+        .tooltip("VibePet — Vibecoder Squad Companion")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_hub" => open_hub_window(app.clone()),
             "toggle_pet" => {
-                if let Some(overlay) = app.get_webview_window("overlay") {
-                    if overlay.is_visible().unwrap_or(true) {
-                        let _ = overlay.hide();
-                    } else {
-                        let _ = overlay.show();
-                    }
+                if let Some(state) = app.try_state::<AppState>() {
+                    let updated = {
+                        let mut cfg = state.config.write().unwrap();
+                        cfg.overlay_visible = !cfg.overlay_visible;
+                        let _ = config::save_config(&state.data_dir, &cfg);
+                        cfg.clone()
+                    };
+                    sync_pet_windows(app, &updated);
+                    let _ = app.emit("config-updated", &updated);
                 }
             }
             "toggle_dnd" => {
@@ -523,7 +670,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     };
                     if let Ok(mut rt) = state.runtime.lock() {
                         rt.status.dnd_active = updated.sanity.dnd_manual;
-                        emit_status(app, &rt.status);
+                        for st in rt.instance_statuses.values_mut() {
+                            st.dnd_active = updated.sanity.dnd_manual;
+                        }
+                        for st in rt.instance_statuses.values() {
+                            emit_status(app, st);
+                        }
                     }
                     let _ = app.emit("config-updated", &updated);
                 }
@@ -557,7 +709,7 @@ fn spawn_background_loops(
     mut win_rx: mpsc::UnboundedReceiver<ActiveWindowInfo>,
     mut hook_rx: mpsc::UnboundedReceiver<WebhookEventPayload>,
 ) {
-    // 1. Active Window Event Loop
+    // 1. Active Window Event Loop (routes to matching multi-pet slots)
     let app_win = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(info) = win_rx.recv().await {
@@ -566,28 +718,58 @@ fn spawn_background_loops(
             };
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
             let eval = rules::evaluate_active_window(&info, &cfg.rules, &cfg.blacklist);
+            let slots = effective_slots(&cfg);
 
             if let Ok(mut rt) = state.runtime.lock() {
                 let dnd = rt.sanity.is_dnd_active(&cfg.sanity, info.is_fullscreen);
+                let streak = rt.sanity.coding_streak_secs;
                 rt.current_window = Some(info.clone());
                 rt.is_coding_app = eval.is_coding_app;
                 rt.is_blacklisted = eval.blacklisted;
-                rt.status.active_app = if eval.blacklisted {
+
+                let active_app = if eval.blacklisted {
                     None
                 } else {
                     Some(info.process_name.clone())
                 };
-                rt.status.dnd_active = dnd;
-                rt.status.state = if dnd { PetState::Sleep } else { eval.state };
-                rt.status.bubble_text = if dnd { None } else { eval.bubble_text };
-                rt.status.play_chime = false;
-                rt.status.chime_kind = None;
-                emit_status(&app_win, &rt.status);
+
+                for slot in &slots {
+                    if !slot.enabled {
+                        continue;
+                    }
+                    let matched_slot = rules::slot_matches_window(&slot.bound_source, &info);
+                    let entry = rt
+                        .instance_statuses
+                        .entry(slot.instance_id.clone())
+                        .or_insert_with(|| default_status_for(&slot.instance_id));
+                    entry.active_app = active_app.clone();
+                    entry.dnd_active = dnd;
+                    entry.coding_streak_secs = streak;
+                    entry.play_chime = false;
+                    entry.chime_kind = None;
+
+                    if dnd {
+                        entry.state = PetState::Sleep;
+                        entry.bubble_text = None;
+                    } else if matched_slot {
+                        entry.state = eval.state;
+                        entry.bubble_text = eval.bubble_text.clone();
+                    } else if !matches!(entry.state, PetState::Thinking | PetState::Celebrate | PetState::Error | PetState::Talk) {
+                        // Keep other specialist pets idle when user is focused on a different tool
+                        entry.state = PetState::Idle;
+                    }
+
+                    let snapshot = entry.clone();
+                    if slot.instance_id == "primary" {
+                        rt.status = snapshot.clone();
+                    }
+                    emit_status(&app_win, &snapshot);
+                }
             };
         }
     });
 
-    // 2. Webhook Event Loop (AI Coding Agents / CLI)
+    // 2. Webhook Event Loop (routes to matching multi-pet slots by bound_source)
     let app_hook = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(payload) = hook_rx.recv().await {
@@ -595,8 +777,8 @@ fn spawn_background_loops(
                 continue;
             };
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-            let manifest = active_manifest(&state.data_dir, &cfg.active_pet_id);
             let eval = rules::evaluate_webhook_event(&payload, &cfg.custom_agents);
+            let slots = effective_slots(&cfg);
 
             if let Ok(mut rt) = state.runtime.lock() {
                 let is_fs = rt
@@ -606,26 +788,55 @@ fn spawn_background_loops(
                     .unwrap_or(false);
                 let dnd = rt.sanity.is_dnd_active(&cfg.sanity, is_fs);
 
-                let bubble = eval
-                    .bubble_text
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| rt.ai_guard.pick_canned(&manifest, eval.event_key));
+                let matching_slots: Vec<ActivePetSlot> = slots
+                    .iter()
+                    .filter(|s| s.enabled && rules::slot_matches_source(&s.bound_source, &payload.source))
+                    .cloned()
+                    .collect();
 
-                rt.last_event_text = Some(format!("{}: {}", payload.source, bubble));
-                rt.status.dnd_active = dnd;
+                // Fallback to primary slot if no specialist slot matched
+                let targets = if matching_slots.is_empty() {
+                    slots.into_iter().take(1).collect()
+                } else {
+                    matching_slots
+                };
 
-                if !dnd && cfg.sanity.agent_alerts_enabled {
-                    rt.status.state = eval.state;
-                    rt.status.bubble_text = Some(bubble);
-                    rt.status.play_chime = cfg.sanity.sound_enabled && eval.chime_kind.is_some();
-                    rt.status.chime_kind = eval.chime_kind;
-                    emit_status(&app_hook, &rt.status);
+                for (i, slot) in targets.into_iter().enumerate() {
+                    let manifest = active_manifest(&state.data_dir, &slot.pet_id);
+                    let bubble = eval
+                        .bubble_text
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| rt.ai_guard.pick_canned(&manifest, eval.event_key));
+
+                    if i == 0 {
+                        rt.last_event_text = Some(format!("{}: {}", payload.source, bubble));
+                    }
+
+                    let entry = rt
+                        .instance_statuses
+                        .entry(slot.instance_id.clone())
+                        .or_insert_with(|| default_status_for(&slot.instance_id));
+                    entry.dnd_active = dnd;
+
+                    if !dnd && cfg.sanity.agent_alerts_enabled {
+                        entry.state = eval.state;
+                        entry.bubble_text = Some(bubble);
+                        // Play chime once (on the first matching pet) so multiple pets don't echo audio
+                        entry.play_chime = i == 0 && cfg.sanity.sound_enabled && eval.chime_kind.is_some();
+                        entry.chime_kind = eval.chime_kind.clone();
+                        let snapshot = entry.clone();
+                        if slot.instance_id == "primary" {
+                            rt.status = snapshot.clone();
+                        }
+                        emit_status(&app_hook, &snapshot);
+                    }
                 }
             };
         }
     });
 
-    // 3. Core Sanity Ticker (10s cadence)
+    // 3. Core Sanity Ticker (10s cadence — nudges primary pet)
     let app_sanity = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -635,7 +846,16 @@ fn spawn_background_loops(
                 continue;
             };
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-            let manifest = active_manifest(&state.data_dir, &cfg.active_pet_id);
+            let primary_slot = effective_slots(&cfg).into_iter().next();
+            let primary_pet_id = primary_slot
+                .as_ref()
+                .map(|s| s.pet_id.clone())
+                .unwrap_or_else(|| cfg.active_pet_id.clone());
+            let primary_instance = primary_slot
+                .as_ref()
+                .map(|s| s.instance_id.clone())
+                .unwrap_or_else(|| "primary".to_string());
+            let manifest = active_manifest(&state.data_dir, &primary_pet_id);
             let is_fs = state.os_adapter.is_foreground_fullscreen();
 
             if let Ok(mut rt) = state.runtime.lock() {
@@ -649,15 +869,24 @@ fn spawn_background_loops(
                     .sanity
                     .tick(10, is_coding, is_fs, &cfg.sanity, custom_breaks);
                 let dnd = rt.sanity.is_dnd_active(&cfg.sanity, is_fs);
-                rt.status.coding_streak_secs = rt.sanity.coding_streak_secs;
+                let streak = rt.sanity.coding_streak_secs;
+                rt.status.coding_streak_secs = streak;
                 rt.status.dnd_active = dnd;
 
                 if let Some(n) = nudge {
-                    rt.status.state = PetState::Talk;
-                    rt.status.bubble_text = Some(n.message);
-                    rt.status.play_chime = cfg.sanity.sound_enabled;
-                    rt.status.chime_kind = Some("break".into());
-                    emit_status(&app_sanity, &rt.status);
+                    let entry = rt
+                        .instance_statuses
+                        .entry(primary_instance.clone())
+                        .or_insert_with(|| default_status_for(&primary_instance));
+                    entry.coding_streak_secs = streak;
+                    entry.dnd_active = dnd;
+                    entry.state = PetState::Talk;
+                    entry.bubble_text = Some(n.message);
+                    entry.play_chime = cfg.sanity.sound_enabled;
+                    entry.chime_kind = Some("break".into());
+                    let snapshot = entry.clone();
+                    rt.status = snapshot.clone();
+                    emit_status(&app_sanity, &snapshot);
                 }
             };
         }
@@ -709,16 +938,11 @@ pub fn run() {
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
-
-            // Register default global shortcut (non-fatal if already bound on OS)
             let _ = handle
                 .global_shortcut()
                 .register(initial_config.hotkey.as_str());
-
-            // Setup System Tray
             let _ = setup_tray(&handle);
 
-            // Start Local HTTP Webhook Server (127.0.0.1:47890)
             let wh_state = WebhookServerState {
                 tx: hook_tx.clone(),
                 auth_token: webhook_token.clone(),
@@ -727,7 +951,7 @@ pub fn run() {
                 webhook::spawn_webhook_server(webhook_port, wh_state);
             });
 
-            // Position overlay cleanly near bottom-right of primary monitor on startup
+            // Position primary overlay neatly above bottom-right taskbar
             if let Some(overlay) = handle.get_webview_window("overlay") {
                 if let Ok(Some(monitor)) = overlay.current_monitor() {
                     let size = monitor.size();
@@ -739,7 +963,10 @@ pub fn run() {
                 }
             }
 
-            // Hide Control Hub on window close (stays in system tray); on returning launches start silently in tray
+            // Spawn any extra configured multi-pet windows immediately
+            sync_pet_windows(&handle, &initial_config);
+
+            // Hide Control Hub on window close; on returning launches start silently in tray
             if let Some(hub) = handle.get_webview_window("hub") {
                 if initial_config.onboarding_completed {
                     let _ = hub.hide();
@@ -760,6 +987,7 @@ pub fn run() {
             get_config,
             save_app_config,
             get_runtime_status,
+            get_instance_status,
             list_running_apps,
             list_pets,
             import_petpack_file,

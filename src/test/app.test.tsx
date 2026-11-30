@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { computeSpriteSlice, formatStreakDuration } from "../lib/spriteMath";
+import { api } from "../lib/tauriApi";
 import { BindingsTab } from "../hub/BindingsTab";
 import { HooksTab } from "../hub/HooksTab";
+import { PetStudioTab } from "../hub/PetStudioTab";
 import type { AppConfig } from "../types";
 
 const MOCK_CONFIG: AppConfig = {
@@ -12,6 +14,16 @@ const MOCK_CONFIG: AppConfig = {
   overlayVisible: true,
   hotkey: "CommandOrControl+Shift+P",
   launchAtLogin: false,
+  activePets: [
+    {
+      instanceId: "primary",
+      petId: "vibe-cat-default",
+      label: "Byte · Antigravity",
+      scale: 2,
+      boundSource: "antigravity",
+      enabled: true,
+    },
+  ],
   rules: [
     {
       id: "rule-antigravity",
@@ -135,5 +147,33 @@ describe("HooksTab", () => {
     const updatedCfg: AppConfig = onSave.mock.calls[0][0];
     expect(updatedCfg.customAgents[0].sourceKey).toBe("opencode");
     expect(updatedCfg.customAgents[0].name).toBe("OpenCode");
+  });
+});
+
+describe("PetStudioTab Multi-Pet Squad", () => {
+  it("lists all 4 built-in mascots and spawns an additional desktop pet", async () => {
+    const pets = await api.listPets();
+    expect(pets).toHaveLength(4);
+    const onSaveConfig = vi.fn().mockResolvedValue(undefined);
+    const onRefreshPets = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <PetStudioTab
+        config={MOCK_CONFIG}
+        pets={pets}
+        onSaveConfig={onSaveConfig}
+        onRefreshPets={onRefreshPets}
+      />,
+    );
+
+    expect(screen.getAllByText("Spike the Hedgecoder").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Quack the Rubber Duck").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Kibo the Shiba").length).toBeGreaterThanOrEqual(2);
+
+    fireEvent.click(screen.getByRole("button", { name: /Add Pet to Desktop/i }));
+    await waitFor(() => expect(onSaveConfig).toHaveBeenCalledTimes(1));
+    const updated: AppConfig = onSaveConfig.mock.calls[0][0];
+    expect(updated.activePets).toHaveLength(2);
+    expect(updated.activePets[1].petId).toBe("spike-hedgehog");
   });
 });

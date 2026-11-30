@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for VibePet overlay and Control Hub windows",
-  "windows": ["overlay", "hub"],
+  "description": "Default capabilities for VibePet multi-pet overlay and Control Hub windows",
+  "windows": ["overlay", "overlay-*", "hub"],
   "permissions": [
     "core:default",
     "core:window:allow-set-ignore-cursor-events",

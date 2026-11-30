@@ -199,6 +199,36 @@ pub struct CustomAgentBinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct ActivePetSlot {
+    pub instance_id: String,
+    pub pet_id: String,
+    pub label: String,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    /// `"all"` reacts to everything, or bind to `"antigravity"`, `"codex"`, `"claude-code"`, `"cursor"`, `"gemini-cli"`, or any custom source key.
+    #[serde(default = "default_bound_source")]
+    pub bound_source: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_bound_source() -> String {
+    "all".to_string()
+}
+
+pub fn default_active_pets() -> Vec<ActivePetSlot> {
+    vec![ActivePetSlot {
+        instance_id: "primary".into(),
+        pet_id: "vibe-cat-default".into(),
+        label: "Byte (All)".into(),
+        scale: 2.0,
+        bound_source: "all".into(),
+        enabled: true,
+    }]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub onboarding_completed: bool,
     pub active_pet_id: String,
@@ -206,6 +236,8 @@ pub struct AppConfig {
     pub overlay_visible: bool,
     pub hotkey: String,
     pub launch_at_login: bool,
+    #[serde(default = "default_active_pets")]
+    pub active_pets: Vec<ActivePetSlot>,
     pub rules: Vec<BindingRule>,
     #[serde(default = "default_custom_agents")]
     pub custom_agents: Vec<CustomAgentBinding>,
@@ -224,6 +256,7 @@ impl Default for AppConfig {
             overlay_visible: true,
             hotkey: "CommandOrControl+Shift+P".to_string(),
             launch_at_login: false,
+            active_pets: default_active_pets(),
             rules: default_binding_rules(),
             custom_agents: default_custom_agents(),
             blacklist: default_blacklist(),
@@ -435,9 +468,15 @@ pub struct WebhookEventPayload {
     pub custom_state: Option<PetState>,
 }
 
+fn default_instance_id() -> String {
+    "primary".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PetRuntimeStatus {
+    #[serde(default = "default_instance_id")]
+    pub instance_id: String,
     pub state: PetState,
     pub bubble_text: Option<String>,
     pub play_chime: bool,

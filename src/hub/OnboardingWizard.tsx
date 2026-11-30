@@ -109,45 +109,90 @@ export function OnboardingWizard({
         {/* Step Content */}
         <div className="p-6">
           {step === 1 && activePet && (
-            <div className="flex flex-col items-center gap-5 sm:flex-row">
-              <div className="flex h-44 w-44 shrink-0 flex-col items-center justify-center rounded-2xl border border-[#252a3b] bg-[#0e1017]">
-                <SpriteCanvas
-                  petId={activePet.id}
-                  manifest={activePet.manifest}
-                  state="coding"
-                  scale={draft.petScale}
-                />
+            <div className="space-y-4">
+              <p className="text-xs leading-relaxed text-[#b7c0d6]">
+                Pick your starter companion below (you can spawn{" "}
+                <strong className="text-white">up to 6 pets at once</strong> and
+                assign each one to Antigravity, Codex, Claude Code, or import custom{" "}
+                <code className="rounded bg-[#252a3b] px-1.5 py-0.5 font-mono text-[#7be495]">
+                  .petpack
+                </code>{" "}
+                pets anytime in Pet Studio).
+              </p>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {pets.slice(0, 4).map((pet) => {
+                  const chosen = draft.activePetId === pet.id;
+                  return (
+                    <button
+                      key={pet.id}
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          activePetId: pet.id,
+                          activePets: (prev.activePets?.length
+                            ? prev.activePets
+                            : [
+                                {
+                                  instanceId: "primary",
+                                  petId: pet.id,
+                                  label: `${pet.name.split(" ")[0]} (All)`,
+                                  scale: prev.petScale,
+                                  boundSource: "all",
+                                  enabled: true,
+                                },
+                              ]
+                          ).map((s) =>
+                            s.instanceId === "primary"
+                              ? { ...s, petId: pet.id, label: `${pet.name.split(" ")[0]} (All)` }
+                              : s,
+                          ),
+                        }))
+                      }
+                      className={`flex flex-col items-center rounded-xl border p-3 transition ${
+                        chosen
+                          ? "border-[#4fd180] bg-[#4fd180]/10 text-white"
+                          : "border-[#252a3b] bg-[#0e1017] text-[#9aa3ba] hover:border-[#333950]"
+                      }`}
+                    >
+                      <SpriteCanvas
+                        petId={pet.id}
+                        manifest={pet.manifest}
+                        state={chosen ? "coding" : "idle"}
+                        scale={1.2}
+                      />
+                      <span className="mt-2 truncate text-xs font-semibold">
+                        {pet.name.split(" ")[0]}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
-              <div className="flex-1 space-y-4">
-                <p className="text-sm leading-relaxed text-[#b7c0d6]">
-                  <strong className="text-white">{activePet.name}</strong> floats
-                  quietly above your taskbar, reacts to Antigravity, Codex,
-                  Claude Code, Cursor, and VS Code, and nudges you before burnout
-                  hits. Next time you open VibePet, it launches silently to the
-                  tray.
-                </p>
-                <div>
-                  <label className="mb-1.5 flex justify-between text-xs text-[#9aa3ba]">
-                    <span>Pet Size Scale</span>
-                    <span className="font-mono text-[#7be495]">
-                      {draft.petScale.toFixed(1)}x
-                    </span>
-                  </label>
-                  <input
-                    type="range"
-                    min={1}
-                    max={3}
-                    step={0.25}
-                    value={draft.petScale}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        petScale: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full accent-[#4fd180]"
-                  />
-                </div>
+              <div>
+                <label className="mb-1 flex justify-between text-xs text-[#9aa3ba]">
+                  <span>Pet Size Scale</span>
+                  <span className="font-mono text-[#7be495]">
+                    {draft.petScale.toFixed(1)}x
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={1}
+                  max={3}
+                  step={0.25}
+                  value={draft.petScale}
+                  onChange={(e) => {
+                    const sc = Number(e.target.value);
+                    setDraft((prev) => ({
+                      ...prev,
+                      petScale: sc,
+                      activePets: (prev.activePets ?? []).map((s) =>
+                        s.instanceId === "primary" ? { ...s, scale: sc } : s,
+                      ),
+                    }));
+                  }}
+                  className="w-full accent-[#4fd180]"
+                />
               </div>
             </div>
           )}

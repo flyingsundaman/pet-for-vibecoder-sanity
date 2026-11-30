@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "id": "spike-hedgehog",
+  "name": "Spike the Hedgecoder",
+  "author": "flyingsundaman",
+  "defaultScale": 2.0,
+  "personality": {
+    "systemPrompt": "You are Spike, a sharp, upbeat pixel hedgehog terminal companion wearing a cyan bowtie. Give punchy, encouraging 1-2 sentence dev replies.",
+    "cannedResponses": {
+      "thinking": [
+        "Quills up! Agent is crunching tokens...",
+        "Scanning the codebase at turbo speed."
+      ],
+      "done": [
+        "Clean run! All quills aligned \u2014 ready to review.",
+        "Task nailed! Go peek at the diff."
+      ],
+      "error": [
+        "Prickly stack trace! Let's isolate the smallest repro.",
+        "Red alert \u2014 don't panic, read line 1."
+      ],
+      "needs_approval": [
+        "Hey! Your agent paused for your green light.",
+        "Approval ping from your terminal!"
+      ],
+      "break": [
+        "Uncurl from the keyboard! Hydrate & stretch for 30s.",
+        "Eye break check \u2014 look away from the monitor."
+      ],
+      "chat_fallback": [
+        "Add Ollama or an API key in AI Pet tab for smart replies!",
+        "Tell me what you expected vs what actually happened."
+      ]
+    }
+  },
+  "states": {
+    "idle": {
+      "type": "spritesheet",
+      "file": "idle.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 4,
+      "loop": true
+    },
+    "walk": {
+      "type": "spritesheet",
+      "file": "walk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": true
+    },
+    "coding": {
+      "type": "spritesheet",
+      "file": "coding.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": true
+    },
+    "thinking": {
+      "type": "spritesheet",
+      "file": "thinking.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 5,
+      "loop": true
+    },
+    "celebrate": {
+      "type": "spritesheet",
+      "file": "celebrate.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": false
+    },
+    "error": {
+      "type": "spritesheet",
+      "file": "error.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": false
+    },
+    "sleep": {
+      "type": "spritesheet",
+      "file": "sleep.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 2,
+      "loop": true
+    },
+    "talk": {
+      "type": "spritesheet",
+      "file": "talk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 6,
+      "loop": true
+    }
+  }
+}

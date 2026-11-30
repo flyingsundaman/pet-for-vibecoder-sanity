@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { CopyPlus, Download, Save, Upload } from "lucide-react";
+import { CopyPlus, Download, Plus, Save, Trash2, Upload, Users } from "lucide-react";
 import { api, isTauriRuntime } from "../lib/tauriApi";
 import { SpriteCanvas } from "../overlay/SpriteCanvas";
 import {
   ALL_PET_STATES,
+  type ActivePetSlot,
   type AppConfig,
   type PetManifest,
   type PetState,
@@ -18,6 +19,17 @@ interface PetStudioTabProps {
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onRefreshPets: () => Promise<void>;
 }
+
+const MAX_DESKTOP_PETS = 6;
+
+const DEFAULT_AGENT_TARGETS = [
+  { value: "all", label: "All Apps & Agents" },
+  { value: "antigravity", label: "Google Antigravity" },
+  { value: "codex", label: "OpenAI Codex CLI" },
+  { value: "claude-code", label: "Claude Code" },
+  { value: "cursor", label: "Cursor" },
+  { value: "gemini-cli", label: "Gemini CLI" },
+];
 
 export function PetStudioTab({
   config,
@@ -33,6 +45,33 @@ export function PetStudioTab({
   const selectedPet =
     pets.find((p) => p.id === selectedPetId) ?? pets[0] ?? null;
 
+  const activeSlots: ActivePetSlot[] =
+    config.activePets && config.activePets.length > 0
+      ? config.activePets
+      : [
+          {
+            instanceId: "primary",
+            petId: config.activePetId,
+            label: "Byte (All)",
+            scale: config.petScale,
+            boundSource: "all",
+            enabled: true,
+          },
+        ];
+
+  // Combine built-in targets with user-defined custom agent keys
+  const agentTargetOptions = [
+    ...DEFAULT_AGENT_TARGETS,
+    ...(config.customAgents ?? [])
+      .filter(
+        (a) =>
+          !DEFAULT_AGENT_TARGETS.some(
+            (d) => d.value.toLowerCase() === a.sourceKey.toLowerCase(),
+          ),
+      )
+      .map((a) => ({ value: a.sourceKey, label: `${a.name} (${a.sourceKey})` })),
+  ];
+
   useEffect(() => {
     if (selectedPet) {
       setDraftManifest(structuredClone(selectedPet.manifest));
@@ -41,6 +80,53 @@ export function PetStudioTab({
 
   const currentAnim: StateAnimation | undefined =
     draftManifest?.states[previewState];
+
+  const saveSlots = async (nextSlots: ActivePetSlot[]) => {
+    const primary = nextSlots.find((s) => s.instanceId === "primary") ?? nextSlots[0];
+    await onSaveConfig({
+      ...config,
+      activePets: nextSlots,
+      activePetId: primary?.petId ?? config.activePetId,
+      petScale: primary?.scale ?? config.petScale,
+    });
+  };
+
+  const handleAddDesktopPet = async (preferredPetId?: string) => {
+    if (activeSlots.length >= MAX_DESKTOP_PETS) {
+      setNotice(`Maximum ${MAX_DESKTOP_PETS} active pets on screen to keep RAM lightweight.`);
+      return;
+    }
+    const nextMascot =
+      pets.find((p) => p.id === preferredPetId) ??
+      pets[activeSlots.length % Math.max(1, pets.length)];
+    const defaultSources = ["all", "codex", "antigravity", "claude-code", "cursor", "gemini-cli"];
+    const nextSource = defaultSources[activeSlots.length % defaultSources.length];
+    const newSlot: ActivePetSlot = {
+      instanceId: `pet-${Date.now().toString().slice(-4)}`,
+      petId: nextMascot?.id ?? "vibe-cat-default",
+      label: `${nextMascot?.name.split(" ")[0] ?? "Pet"} · ${nextSource}`,
+      scale: 2.0,
+      boundSource: nextSource,
+      enabled: true,
+    };
+    await saveSlots([...activeSlots, newSlot]);
+    setNotice(`Spawned "${newSlot.label}" on your desktop! Drag it anywhere you like.`);
+  };
+
+  const updateSlot = async (
+    instanceId: string,
+    patch: Partial<ActivePetSlot>,
+  ) => {
+    const nextSlots = activeSlots.map((s) =>
+      s.instanceId === instanceId ? { ...s, ...patch } : s,
+    );
+    await saveSlots(nextSlots);
+  };
+
+  const removeSlot = async (instanceId: string) => {
+    if (instanceId === "primary" || activeSlots.length <= 1) return;
+    await saveSlots(activeSlots.filter((s) => s.instanceId !== instanceId));
+  };
 
   const handleImportPetpack = async () => {
     if (!isTauriRuntime()) {
@@ -56,8 +142,7 @@ export function PetStudioTab({
       const imported = await api.importPetpack(file);
       await onRefreshPets();
       setSelectedPetId(imported.id);
-      await onSaveConfig({ ...config, activePetId: imported.id });
-      setNotice(`Imported "${imported.name}" (${imported.id})!`);
+      setNotice(`Imported "${imported.name}" (${imported.id})! Assign it to any desktop slot above.`);
     } catch (err) {
       setNotice(`Import error: ${String(err)}`);
     }
@@ -65,7 +150,7 @@ export function PetStudioTab({
 
   const handleExportPetpack = async () => {
     if (!selectedPet || selectedPet.builtin) {
-      setNotice("Clone the built-in pet into a custom pet first to export it.");
+      setNotice("Clone a built-in pet into a custom pet first to export it.");
       return;
     }
     if (!isTauriRuntime()) return;
@@ -89,7 +174,6 @@ export function PetStudioTab({
     cloned.id = newId;
     cloned.name = `${selectedPet.name} (Custom)`;
     cloned.author = "You";
-    // Copy built-in PNGs or start cleanly by fetching default assets into the custom pet folder
     try {
       for (const anim of Object.values(cloned.states)) {
         const src = await api.readPetAsset(selectedPet.id, anim.file);
@@ -106,7 +190,7 @@ export function PetStudioTab({
       await api.saveCustomPet(cloned);
       await onRefreshPets();
       setSelectedPetId(newId);
-      setNotice(`Created custom pet "${cloned.name}"! You can now replace sprites/GIFs per state.`);
+      setNotice(`Created custom pet "${cloned.name}"! You can now upload custom PNG sprites or GIFs per state.`);
     } catch (err) {
       setNotice(`Clone failed: ${String(err)}`);
     }
@@ -174,13 +258,152 @@ export function PetStudioTab({
 
   return (
     <div className="space-y-6">
-      {/* Pet Library + Import/Export */}
+      {/* Multi-Pet Desktop Squad Manager */}
       <section className="rounded-2xl border border-[#252a3b] bg-[#151822] p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-white">Pet Library</h3>
+            <div className="flex items-center gap-2">
+              <Users className="h-4 w-4 text-[#7be495]" />
+              <h3 className="text-sm font-semibold text-white">
+                Desktop Pet Squad ({activeSlots.length}/{MAX_DESKTOP_PETS})
+              </h3>
+            </div>
+            <p className="mt-0.5 text-xs text-[#848ea6]">
+              Run multiple pets on screen at once and bind each pet to its own AI
+              coding agent (e.g. Byte → Antigravity, Spike → Codex).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleAddDesktopPet()}
+            disabled={activeSlots.length >= MAX_DESKTOP_PETS}
+            className="flex items-center gap-1.5 rounded-lg bg-[#4fd180] px-3.5 py-2 text-xs font-semibold text-[#0e1017] transition hover:bg-[#7be495] disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Add Pet to Desktop
+          </button>
+        </div>
+
+        {notice && (
+          <p className="mb-3 rounded-lg bg-[#4fd180]/10 px-3 py-2 font-mono text-xs text-[#7be495]">
+            {notice}
+          </p>
+        )}
+
+        <div className="space-y-2.5">
+          {activeSlots.map((slot) => {
+            const petObj = pets.find((p) => p.id === slot.petId) ?? pets[0];
+            return (
+              <div
+                key={slot.instanceId}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#252a3b] bg-[#0e1017] px-3.5 py-3"
+              >
+                <div className="flex items-center gap-3">
+                  <input
+                    type="checkbox"
+                    checked={slot.enabled}
+                    onChange={(e) =>
+                      updateSlot(slot.instanceId, { enabled: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-[#4fd180]"
+                  />
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[#151822]">
+                    {petObj && (
+                      <SpriteCanvas
+                        petId={petObj.id}
+                        manifest={petObj.manifest}
+                        state="idle"
+                        scale={0.62}
+                      />
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <input
+                      value={slot.label}
+                      onChange={(e) =>
+                        updateSlot(slot.instanceId, { label: e.target.value })
+                      }
+                      aria-label="Pet slot label"
+                      className="w-36 rounded border border-transparent bg-transparent px-1 text-xs font-semibold text-white hover:border-[#2d3347] focus:border-[#7be495] focus:bg-[#151822] focus:outline-none"
+                    />
+                    <div className="font-mono text-[10px] text-[#68718a]">
+                      {slot.instanceId === "primary" ? "primary window" : slot.instanceId}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={slot.petId}
+                    onChange={(e) =>
+                      updateSlot(slot.instanceId, { petId: e.target.value })
+                    }
+                    aria-label="Mascot"
+                    className="rounded-lg border border-[#2d3347] bg-[#151822] px-2.5 py-1.5 text-xs text-white focus:border-[#7be495] focus:outline-none"
+                  >
+                    {pets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={slot.boundSource}
+                    onChange={(e) =>
+                      updateSlot(slot.instanceId, { boundSource: e.target.value })
+                    }
+                    aria-label="Bound agent target"
+                    className="rounded-lg border border-[#2d3347] bg-[#151822] px-2.5 py-1.5 font-mono text-xs text-[#6ee2f5] focus:border-[#7be495] focus:outline-none"
+                  >
+                    {agentTargetOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        Bind: {opt.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={slot.scale}
+                    onChange={(e) =>
+                      updateSlot(slot.instanceId, { scale: Number(e.target.value) })
+                    }
+                    aria-label="Scale"
+                    className="rounded-lg border border-[#2d3347] bg-[#151822] px-2 py-1.5 font-mono text-xs text-[#7be495] focus:border-[#7be495] focus:outline-none"
+                  >
+                    {[1.25, 1.5, 2.0, 2.5, 3.0].map((sc) => (
+                      <option key={sc} value={sc}>
+                        {sc.toFixed(2)}x
+                      </option>
+                    ))}
+                  </select>
+
+                  {slot.instanceId !== "primary" && (
+                    <button
+                      type="button"
+                      onClick={() => removeSlot(slot.instanceId)}
+                      className="rounded-lg p-1.5 text-[#848ea6] hover:bg-[#f46b7d]/15 hover:text-[#f46b7d]"
+                      aria-label={`Remove ${slot.label}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Pet Library (4 Built-in Mascots + Custom .petpack) */}
+      <section className="rounded-2xl border border-[#252a3b] bg-[#151822] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white">
+              Pet Library ({pets.length} Available)
+            </h3>
             <p className="text-xs text-[#848ea6]">
-              Switch your desktop companion or share portable{" "}
+              4 built-in pixel-art mascots ready out of the box, plus custom{" "}
               <code className="font-mono text-[#7be495]">.petpack</code> bundles.
             </p>
           </div>
@@ -212,16 +435,10 @@ export function PetStudioTab({
           </div>
         </div>
 
-        {notice && (
-          <p className="mb-3 rounded-lg bg-[#4fd180]/10 px-3 py-2 font-mono text-xs text-[#7be495]">
-            {notice}
-          </p>
-        )}
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {pets.map((pet) => {
-            const isActive = config.activePetId === pet.id;
             const isSelected = selectedPet?.id === pet.id;
+            const spawnedCount = activeSlots.filter((s) => s.petId === pet.id && s.enabled).length;
             return (
               <div
                 key={pet.id}
@@ -232,31 +449,50 @@ export function PetStudioTab({
                     : "border-[#252a3b] bg-[#0e1017] hover:border-[#333950]"
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-white">
+                <div className="mb-2.5 flex h-20 items-center justify-center rounded-lg bg-[#151822]">
+                  <SpriteCanvas
+                    petId={pet.id}
+                    manifest={pet.manifest}
+                    state="idle"
+                    scale={1.15}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="truncate text-xs font-semibold text-white">
                     {pet.name}
                   </span>
                   {pet.builtin && (
-                    <span className="rounded bg-[#252a3b] px-1.5 py-0.5 font-mono text-[10px] text-[#9aa3ba]">
+                    <span className="shrink-0 rounded bg-[#252a3b] px-1.5 py-0.5 font-mono text-[9px] text-[#9aa3ba]">
                       built-in
                     </span>
                   )}
                 </div>
-                <p className="mt-0.5 text-xs text-[#848ea6]">by {pet.author}</p>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSaveConfig({ ...config, activePetId: pet.id });
-                  }}
-                  className={`mt-3 w-full rounded-lg py-1.5 text-xs font-semibold transition ${
-                    isActive
-                      ? "bg-[#4fd180]/20 text-[#7be495]"
-                      : "bg-[#252a3b] text-white hover:bg-[#4fd180] hover:text-[#0e1017]"
-                  }`}
-                >
-                  {isActive ? "Active on Desktop" : "Set Active"}
-                </button>
+                <p className="mt-0.5 text-[11px] text-[#848ea6]">
+                  {spawnedCount > 0 ? `${spawnedCount} on desktop` : `by ${pet.author}`}
+                </p>
+                <div className="mt-2.5 flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateSlot("primary", { petId: pet.id });
+                    }}
+                    className="flex-1 rounded-lg bg-[#252a3b] py-1.5 text-[11px] font-medium text-white transition hover:bg-[#4fd180] hover:text-[#0e1017]"
+                  >
+                    Use Primary
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleAddDesktopPet(pet.id);
+                    }}
+                    title="Spawn as additional desktop pet"
+                    className="rounded-lg border border-[#333950] px-2 py-1.5 text-[11px] text-[#7be495] hover:border-[#7be495]"
+                  >
+                    +Spawn
+                  </button>
+                </div>
               </div>
             );
           })}
@@ -266,7 +502,6 @@ export function PetStudioTab({
       {/* Live Preview & Animation Studio */}
       {selectedPet && draftManifest && (
         <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          {/* Left: Live Sprite Stage */}
           <div className="flex flex-col items-center justify-between rounded-2xl border border-[#252a3b] bg-[#151822] p-5 lg:col-span-5">
             <div className="w-full">
               <div className="flex items-center justify-between">
@@ -275,60 +510,34 @@ export function PetStudioTab({
                   {previewState}
                 </span>
               </div>
-              <div className="mt-4 flex h-48 items-center justify-center rounded-xl border border-dashed border-[#333950] bg-[#0e1017]">
+              <div className="mt-4 flex h-44 items-center justify-center rounded-xl border border-dashed border-[#333950] bg-[#0e1017]">
                 <SpriteCanvas
                   petId={selectedPet.id}
                   manifest={draftManifest}
                   state={previewState}
-                  scale={config.petScale}
+                  scale={2.0}
                 />
               </div>
             </div>
 
-            <div className="mt-4 w-full space-y-3">
-              <div className="flex flex-wrap gap-1.5">
-                {ALL_PET_STATES.map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setPreviewState(st)}
-                    className={`rounded-md px-2.5 py-1 font-mono text-[11px] transition ${
-                      previewState === st
-                        ? "bg-[#4fd180] font-semibold text-[#0e1017]"
-                        : "bg-[#0e1017] text-[#9aa3ba] hover:text-white"
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ))}
-              </div>
-
-              <div>
-                <label className="mb-1 flex justify-between text-xs text-[#9aa3ba]">
-                  <span>Desktop Pet Scale</span>
-                  <span className="font-mono text-[#7be495]">
-                    {config.petScale.toFixed(2)}x
-                  </span>
-                </label>
-                <input
-                  type="range"
-                  min={1}
-                  max={3}
-                  step={0.25}
-                  value={config.petScale}
-                  onChange={(e) =>
-                    onSaveConfig({
-                      ...config,
-                      petScale: Number(e.target.value),
-                    })
-                  }
-                  className="w-full accent-[#4fd180]"
-                />
-              </div>
+            <div className="mt-4 w-full flex flex-wrap gap-1.5">
+              {ALL_PET_STATES.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setPreviewState(st)}
+                  className={`rounded-md px-2.5 py-1 font-mono text-[11px] transition ${
+                    previewState === st
+                      ? "bg-[#4fd180] font-semibold text-[#0e1017]"
+                      : "bg-[#0e1017] text-[#9aa3ba] hover:text-white"
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
             </div>
           </div>
 
-          {/* Right: State Animation & Persona Editor */}
           <div className="space-y-4 rounded-2xl border border-[#252a3b] bg-[#151822] p-5 lg:col-span-7">
             <div className="flex items-center justify-between">
               <div>
@@ -337,8 +546,8 @@ export function PetStudioTab({
                 </h4>
                 {selectedPet.builtin && (
                   <p className="text-xs text-[#f6c967]">
-                    Built-in pet is read-only. Click &ldquo;Clone to Customize&rdquo;
-                    above to edit sprites, GIFs, FPS, or personality.
+                    Built-in mascot is read-only. Click &ldquo;Clone to Customize&rdquo;
+                    to replace sprites/GIFs, FPS, or personality.
                   </p>
                 )}
               </div>

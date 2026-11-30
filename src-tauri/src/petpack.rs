@@ -8,15 +8,25 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const BUILTIN_PET_ID: &str = "vibe-cat-default";
+pub const BUILTIN_PET_IDS: &[&str] = &[
+    "vibe-cat-default",
+    "spike-hedgehog",
+    "mizu-duck",
+    "pixel-shiba",
+];
 const MAX_PETPACK_FILE_BYTES: u64 = 15 * 1024 * 1024; // 15 MB per file
 const MAX_PETPACK_ENTRIES: usize = 64;
 const ALLOWED_EXTENSIONS: &[&str] = &["png", "webp", "gif", "apng", "wav", "ogg", "json"];
+
+pub fn is_builtin_pet_id(id: &str) -> bool {
+    BUILTIN_PET_IDS.contains(&id)
+}
 
 pub fn pets_root_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("pets")
 }
 
-pub fn builtin_default_manifest() -> PetManifest {
+fn standard_8_states() -> HashMap<String, StateAnimation> {
     let mut states = HashMap::new();
     let specs = [
         ("idle", 4, 4, true),
@@ -41,64 +51,99 @@ pub fn builtin_default_manifest() -> PetManifest {
             },
         );
     }
+    states
+}
 
-    let mut canned = HashMap::new();
-    canned.insert(
-        "thinking".into(),
-        vec![
-            "Agent's cooking... grab a sip of water.".into(),
-            "Compiling thoughts. Stay chill.".into(),
-        ],
-    );
-    canned.insert(
-        "done".into(),
-        vec![
-            "Ship it! Agent finished — time to inspect the diff.".into(),
-            "Green light! Your agent wrapped up.".into(),
-        ],
-    );
-    canned.insert(
-        "error".into(),
-        vec![
-            "Oof, red text. Breathe and check the first stack frame.".into(),
-            "Hit a snag. Click me if you want to rubber-duck it.".into(),
-        ],
-    );
-    canned.insert(
-        "needs_approval".into(),
-        vec![
-            "Heads up — your coding agent is waiting on your approval!".into(),
-            "Ping! Agent needs a quick OK from you.".into(),
-        ],
-    );
-    canned.insert(
-        "break".into(),
-        vec![
-            "Long coding streak! Drink water & look 20ft away for 20s.".into(),
-            "Posture & stretch check — your spine will thank you.".into(),
-        ],
-    );
-    canned.insert(
-        "chat_fallback".into(),
-        vec![
-            "Meow! Add an API key or Ollama URL in Control Hub -> AI to chat with an LLM.".into(),
-            "Rubber-duck mode: explain the bug out loud — half the time the fix pops right out."
-                .into(),
-        ],
-    );
+fn make_canned(entries: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
+    entries
+        .iter()
+        .map(|(k, vals)| (k.to_string(), vals.iter().map(|s| s.to_string()).collect()))
+        .collect()
+}
 
-    PetManifest {
-        schema_version: 1,
-        id: BUILTIN_PET_ID.into(),
-        name: "Byte the Vibe Cat".into(),
-        author: "flyingsundaman".into(),
-        default_scale: 2.0,
-        personality: PetPersonality {
-            system_prompt: "You are Byte, a calm, slightly witty senior-dev cat desktop pet. Help the developer stay sane while coding. Reply in 1-2 short, practical sentences.".into(),
-            canned_responses: canned,
+pub fn builtin_default_manifest() -> PetManifest {
+    builtin_manifests().into_iter().next().unwrap()
+}
+
+pub fn builtin_manifests() -> Vec<PetManifest> {
+    vec![
+        PetManifest {
+            schema_version: 1,
+            id: "vibe-cat-default".into(),
+            name: "Byte the Vibe Cat".into(),
+            author: "flyingsundaman".into(),
+            default_scale: 2.0,
+            personality: PetPersonality {
+                system_prompt: "You are Byte, a calm, slightly witty senior-dev cat desktop pet. Help the developer stay sane while coding. Reply in 1-2 short, practical sentences.".into(),
+                canned_responses: make_canned(&[
+                    ("thinking", &["Agent's cooking... grab a sip of water.", "Compiling thoughts. Stay chill."]),
+                    ("done", &["Ship it! Agent finished — time to inspect the diff.", "Green light! Your agent wrapped up."]),
+                    ("error", &["Oof, red text. Breathe and check the first stack frame.", "Hit a snag. Click me to rubber-duck it."]),
+                    ("needs_approval", &["Heads up — your coding agent is waiting on your approval!", "Ping! Agent needs a quick OK."]),
+                    ("break", &["Long coding streak! Drink water & look 20ft away for 20s.", "Posture & stretch check — your spine thanks you."]),
+                    ("chat_fallback", &["Meow! Add an API key or Ollama URL in Control Hub -> AI to chat with an LLM.", "Rubber-duck mode: explain the bug out loud!"]),
+                ]),
+            },
+            states: standard_8_states(),
         },
-        states,
-    }
+        PetManifest {
+            schema_version: 1,
+            id: "spike-hedgehog".into(),
+            name: "Spike the Hedgecoder".into(),
+            author: "flyingsundaman".into(),
+            default_scale: 2.0,
+            personality: PetPersonality {
+                system_prompt: "You are Spike, a sharp, upbeat pixel hedgehog terminal companion wearing a cyan bowtie. Give punchy, encouraging 1-2 sentence dev replies.".into(),
+                canned_responses: make_canned(&[
+                    ("thinking", &["Quills up! Agent is crunching tokens...", "Scanning the codebase at turbo speed."]),
+                    ("done", &["Clean run! All quills aligned — ready to review.", "Task nailed! Go peek at the diff."]),
+                    ("error", &["Prickly stack trace! Let's isolate the smallest repro.", "Red alert — don't panic, read line 1."]),
+                    ("needs_approval", &["Hey! Your agent paused for your green light.", "Approval ping from your terminal!"]),
+                    ("break", &["Uncurl from the keyboard! Hydrate & stretch for 30s.", "Eye break check — look away from the monitor."]),
+                    ("chat_fallback", &["Add Ollama or an API key in AI Pet tab for smart replies!", "Tell me what you expected vs what actually happened."]),
+                ]),
+            },
+            states: standard_8_states(),
+        },
+        PetManifest {
+            schema_version: 1,
+            id: "mizu-duck".into(),
+            name: "Quack the Rubber Duck".into(),
+            author: "flyingsundaman".into(),
+            default_scale: 2.0,
+            personality: PetPersonality {
+                system_prompt: "You are Quack, a deadpan rubber-duck debugger wearing pixel shades. Ask one sharp clarifying question or give a dry 1-2 sentence debugging hint.".into(),
+                canned_responses: make_canned(&[
+                    ("thinking", &["Quack... agent is thinking so you don't have to.", "Processing... don't touch the keyboard yet."]),
+                    ("done", &["Quack! Agent finished. Trust, but verify the diff.", "Done and dusted. Tests green?"]),
+                    ("error", &["Classic bug. Explain your assumption to the duck.", "Quack — error spotted. Check the inputs first."]),
+                    ("needs_approval", &["Quack! Agent wants permission before running that.", "Approval needed in your agent window."]),
+                    ("break", &["Even rubber ducks float away sometimes. Drink water!", "20-20-20 break: blink and hydrate."]),
+                    ("chat_fallback", &["Quack! Explain the bug line by line — you'll spot it.", "Hook up Ollama or BYOK in AI Pet tab to upgrade my brain."]),
+                ]),
+            },
+            states: standard_8_states(),
+        },
+        PetManifest {
+            schema_version: 1,
+            id: "pixel-shiba".into(),
+            name: "Kibo the Shiba".into(),
+            author: "flyingsundaman".into(),
+            default_scale: 2.0,
+            personality: PetPersonality {
+                system_prompt: "You are Kibo, an enthusiastic, loyal pixel Shiba Inu coding buddy wearing a red scarf. Keep morale high and replies practical in 1-2 short sentences.".into(),
+                canned_responses: make_canned(&[
+                    ("thinking", &["Woof! Watching the agent cook...", "Good things compiling! Hold tight."]),
+                    ("done", &["Much green! Very ship! Agent is done!", "Woof! Ready for your review!"]),
+                    ("error", &["Ruff build! We'll squash this bug together.", "Error found — take a breath and check the logs."]),
+                    ("needs_approval", &["Bork! Your agent needs an approval click!", "Heads up! Waiting on your OK."]),
+                    ("break", &["Walkies time! Stand up, stretch, and sip some water.", "Good devs take breaks — 20s eye rest!"]),
+                    ("chat_fallback", &["Woof! Connect Ollama or an API key in AI Pet tab to chat!", "Tell Kibo what's stuck — I'm all ears!"]),
+                ]),
+            },
+            states: standard_8_states(),
+        },
+    ]
 }
 
 pub fn sanitize_pet_id(raw: &str) -> Result<String, String> {
@@ -162,14 +207,17 @@ pub fn validate_manifest(manifest: &PetManifest) -> Result<(), String> {
 }
 
 pub fn list_pets(app_data_dir: &Path) -> Vec<PetSummary> {
-    let mut pets = vec![PetSummary {
-        id: BUILTIN_PET_ID.into(),
-        name: "Byte the Vibe Cat".into(),
-        author: "flyingsundaman".into(),
-        builtin: true,
-        base_dir: None,
-        manifest: builtin_default_manifest(),
-    }];
+    let mut pets: Vec<PetSummary> = builtin_manifests()
+        .into_iter()
+        .map(|m| PetSummary {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            author: m.author.clone(),
+            builtin: true,
+            base_dir: None,
+            manifest: m,
+        })
+        .collect();
 
     let root = pets_root_dir(app_data_dir);
     let Ok(entries) = fs::read_dir(&root) else {
@@ -260,7 +308,7 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
         .map_err(|e| format!("Invalid manifest.json format: {e}"))?;
 
     let safe_id = sanitize_pet_id(&manifest.id)?;
-    if safe_id == BUILTIN_PET_ID {
+    if is_builtin_pet_id(&safe_id) {
         manifest.id = format!("{safe_id}-custom");
     } else {
         manifest.id = safe_id;
@@ -350,7 +398,7 @@ pub fn save_custom_pet_manifest(
     mut manifest: PetManifest,
 ) -> Result<PetSummary, String> {
     let safe_id = sanitize_pet_id(&manifest.id)?;
-    if safe_id == BUILTIN_PET_ID {
+    if is_builtin_pet_id(&safe_id) {
         return Err("Built-in pet cannot be overwritten directly; clone it with a new ID first".into());
     }
     manifest.id = safe_id;
@@ -380,7 +428,7 @@ pub fn save_state_asset_file(
     data_base64: &str,
 ) -> Result<String, String> {
     let safe_id = sanitize_pet_id(pet_id)?;
-    if safe_id == BUILTIN_PET_ID {
+    if is_builtin_pet_id(&safe_id) {
         return Err("Cannot upload files into built-in pet; create a custom pet first".into());
     }
     if filename.contains("..") || filename.contains('/') || filename.contains('\\') {

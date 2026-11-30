@@ -169,6 +169,32 @@ pub fn evaluate_webhook_event(
     }
 }
 
+/// Returns true if an active pet slot should react to a webhook event from `event_source`.
+pub fn slot_matches_source(bound_source: &str, event_source: &str) -> bool {
+    let b = bound_source.trim().to_lowercase();
+    if b.is_empty() || b == "all" || b == "*" {
+        return true;
+    }
+    let s = event_source.trim().to_lowercase();
+    s == b || s.contains(&b) || b.contains(&s)
+}
+
+/// Returns true if an active pet slot should react to an active OS window change.
+pub fn slot_matches_window(bound_source: &str, window: &ActiveWindowInfo) -> bool {
+    let b = bound_source.trim().to_lowercase();
+    if b.is_empty() || b == "all" || b == "*" {
+        return true;
+    }
+    let proc_lower = window.process_name.to_lowercase();
+    let title_lower = window.window_title.to_lowercase();
+    let keyword = match b.as_str() {
+        "claude-code" | "claude_code" => "claude",
+        "gemini-cli" | "gemini_cli" => "gemini",
+        other => other,
+    };
+    proc_lower.contains(keyword) || title_lower.contains(keyword)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +265,21 @@ mod tests {
             res.bubble_text.as_deref(),
             Some("[Antigravity] Planning refactor...")
         );
+    }
+
+    #[test]
+    fn multi_pet_slots_route_by_agent_source_and_window() {
+        assert!(slot_matches_source("all", "codex"));
+        assert!(slot_matches_source("codex", "codex"));
+        assert!(!slot_matches_source("antigravity", "codex"));
+
+        let agy_win = ActiveWindowInfo {
+            process_name: "Antigravity.exe".into(),
+            window_title: "Google Antigravity".into(),
+            is_fullscreen: false,
+        };
+        assert!(slot_matches_window("all", &agy_win));
+        assert!(slot_matches_window("antigravity", &agy_win));
+        assert!(!slot_matches_window("codex", &agy_win));
     }
 }

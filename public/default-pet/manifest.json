@@ -17,19 +17,19 @@
       ],
       "error": [
         "Oof, red text. Breathe and check the first stack frame.",
-        "Hit a snag. Click me if you want to rubber-duck it."
+        "Hit a snag. Click me to rubber-duck it."
       ],
       "needs_approval": [
         "Heads up \u2014 your coding agent is waiting on your approval!",
-        "Ping! Agent needs a quick OK from you."
+        "Ping! Agent needs a quick OK."
       ],
       "break": [
-        "Long coding streak! Drink water & look 20ft away for 20 seconds.",
-        "Posture & stretch check \u2014 your future back says thanks."
+        "Long coding streak! Drink water & look 20ft away for 20s.",
+        "Posture & stretch check \u2014 your spine thanks you."
       ],
       "chat_fallback": [
-        "Meow! Add an API key or Ollama URL in Control Hub -> AI to chat with an LLM.",
-        "Rubber-duck mode: explain the bug to me out loud \u2014 half the time the fix pops right out."
+        "Meow! Configure Ollama or an API key in Control Hub -> AI to chat with an LLM.",
+        "Rubber-duck mode: explain the bug out loud!"
       ]
     }
   },

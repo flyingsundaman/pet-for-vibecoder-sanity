@@ -14,11 +14,131 @@ import type {
   PetState,
   PetSummary,
   RunningAppInfo,
+  StateAnimation,
   WebhookEventPayload,
 } from "../types";
 
+export const BUILTIN_PET_IDS = new Set([
+  "vibe-cat-default",
+  "spike-hedgehog",
+  "mizu-duck",
+  "pixel-shiba",
+]);
+
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+function standardStates(): Record<string, StateAnimation> {
+  return {
+    idle: { type: "spritesheet", file: "idle.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 4, loop: true },
+    walk: { type: "spritesheet", file: "walk.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 7, loop: true },
+    coding: { type: "spritesheet", file: "coding.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 8, loop: true },
+    thinking: { type: "spritesheet", file: "thinking.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 5, loop: true },
+    celebrate: { type: "spritesheet", file: "celebrate.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 8, loop: false },
+    error: { type: "spritesheet", file: "error.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 7, loop: false },
+    sleep: { type: "spritesheet", file: "sleep.png", frameWidth: 64, frameHeight: 64, frames: 2, fps: 2, loop: true },
+    talk: { type: "spritesheet", file: "talk.png", frameWidth: 64, frameHeight: 64, frames: 2, fps: 6, loop: true },
+  };
+}
+
+const BROWSER_BUILTIN_PETS: PetSummary[] = [
+  {
+    id: "vibe-cat-default",
+    name: "Byte the Vibe Cat",
+    author: "flyingsundaman",
+    builtin: true,
+    baseDir: null,
+    manifest: {
+      schemaVersion: 1,
+      id: "vibe-cat-default",
+      name: "Byte the Vibe Cat",
+      author: "flyingsundaman",
+      defaultScale: 2.0,
+      personality: {
+        systemPrompt: "You are Byte, a calm, witty senior-dev cat desktop pet. Reply in 1-2 short sentences.",
+        cannedResponses: {
+          done: ["Ship it! Agent wrapped up."],
+          error: ["Oof, red text. Breathe & check the stack trace."],
+          break: ["Drink water & look 20ft away for 20s!"],
+          chat_fallback: ["Configure Ollama or an API key in Control Hub -> AI to chat!"],
+        },
+      },
+      states: standardStates(),
+    },
+  },
+  {
+    id: "spike-hedgehog",
+    name: "Spike the Hedgecoder",
+    author: "flyingsundaman",
+    builtin: true,
+    baseDir: null,
+    manifest: {
+      schemaVersion: 1,
+      id: "spike-hedgehog",
+      name: "Spike the Hedgecoder",
+      author: "flyingsundaman",
+      defaultScale: 2.0,
+      personality: {
+        systemPrompt: "You are Spike, a sharp, upbeat pixel hedgehog terminal companion wearing a cyan bowtie.",
+        cannedResponses: {
+          done: ["Clean run! All quills aligned — ready to review."],
+          error: ["Prickly stack trace! Let's isolate the smallest repro."],
+          break: ["Uncurl from the keyboard! Hydrate & stretch."],
+          chat_fallback: ["Tell me what you expected vs what actually happened!"],
+        },
+      },
+      states: standardStates(),
+    },
+  },
+  {
+    id: "mizu-duck",
+    name: "Quack the Rubber Duck",
+    author: "flyingsundaman",
+    builtin: true,
+    baseDir: null,
+    manifest: {
+      schemaVersion: 1,
+      id: "mizu-duck",
+      name: "Quack the Rubber Duck",
+      author: "flyingsundaman",
+      defaultScale: 2.0,
+      personality: {
+        systemPrompt: "You are Quack, a deadpan rubber-duck debugger wearing pixel shades.",
+        cannedResponses: {
+          done: ["Quack! Agent finished. Trust, but verify the diff."],
+          error: ["Classic bug. Explain your assumption to the duck."],
+          break: ["Even rubber ducks float away sometimes. Drink water!"],
+          chat_fallback: ["Quack! Explain the bug line by line — you'll spot it."],
+        },
+      },
+      states: standardStates(),
+    },
+  },
+  {
+    id: "pixel-shiba",
+    name: "Kibo the Shiba",
+    author: "flyingsundaman",
+    builtin: true,
+    baseDir: null,
+    manifest: {
+      schemaVersion: 1,
+      id: "pixel-shiba",
+      name: "Kibo the Shiba",
+      author: "flyingsundaman",
+      defaultScale: 2.0,
+      personality: {
+        systemPrompt: "You are Kibo, an enthusiastic, loyal pixel Shiba Inu coding buddy wearing a red scarf.",
+        cannedResponses: {
+          done: ["Much green! Very ship! Agent is done!"],
+          error: ["Ruff build! We'll squash this bug together."],
+          break: ["Walkies time! Stand up, stretch, and sip water."],
+          chat_fallback: ["Woof! Tell Kibo what's stuck — I'm all ears!"],
+        },
+      },
+      states: standardStates(),
+    },
+  },
+];
 
 const BROWSER_DEFAULT_CONFIG: AppConfig = {
   onboardingCompleted: false,
@@ -27,6 +147,24 @@ const BROWSER_DEFAULT_CONFIG: AppConfig = {
   overlayVisible: true,
   hotkey: "CommandOrControl+Shift+P",
   launchAtLogin: false,
+  activePets: [
+    {
+      instanceId: "primary",
+      petId: "vibe-cat-default",
+      label: "Byte · Antigravity",
+      scale: 2.0,
+      boundSource: "antigravity",
+      enabled: true,
+    },
+    {
+      instanceId: "pet-codex",
+      petId: "spike-hedgehog",
+      label: "Spike · Codex",
+      scale: 2.0,
+      boundSource: "codex",
+      enabled: true,
+    },
+  ],
   rules: [
     {
       id: "rule-antigravity",
@@ -134,41 +272,6 @@ const BROWSER_DEFAULT_CONFIG: AppConfig = {
   },
 };
 
-const BROWSER_BUILTIN_PET: PetSummary = {
-  id: "vibe-cat-default",
-  name: "Byte the Vibe Cat",
-  author: "flyingsundaman",
-  builtin: true,
-  baseDir: null,
-  manifest: {
-    schemaVersion: 1,
-    id: "vibe-cat-default",
-    name: "Byte the Vibe Cat",
-    author: "flyingsundaman",
-    defaultScale: 2.0,
-    personality: {
-      systemPrompt:
-        "You are Byte, a calm, witty senior-dev cat desktop pet. Reply in 1-2 short sentences.",
-      cannedResponses: {
-        done: ["Ship it! Agent wrapped up."],
-        error: ["Oof, red text. Breathe & check the stack trace."],
-        break: ["Drink water & look 20ft away for 20s!"],
-        chat_fallback: ["Configure Ollama or an API key in Control Hub -> AI to chat!"],
-      },
-    },
-    states: {
-      idle: { type: "spritesheet", file: "idle.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 4, loop: true },
-      walk: { type: "spritesheet", file: "walk.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 7, loop: true },
-      coding: { type: "spritesheet", file: "coding.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 8, loop: true },
-      thinking: { type: "spritesheet", file: "thinking.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 5, loop: true },
-      celebrate: { type: "spritesheet", file: "celebrate.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 8, loop: false },
-      error: { type: "spritesheet", file: "error.png", frameWidth: 64, frameHeight: 64, frames: 4, fps: 7, loop: false },
-      sleep: { type: "spritesheet", file: "sleep.png", frameWidth: 64, frameHeight: 64, frames: 2, fps: 2, loop: true },
-      talk: { type: "spritesheet", file: "talk.png", frameWidth: 64, frameHeight: 64, frames: 2, fps: 6, loop: true },
-    },
-  },
-};
-
 const BROWSER_INTEGRATIONS: IntegrationStatus[] = [
   {
     id: "antigravity",
@@ -246,8 +349,9 @@ export const api = {
   async getRuntimeStatus(): Promise<PetRuntimeStatus> {
     if (!isTauriRuntime()) {
       return {
-        state: "idle",
-        bubbleText: "Preview mode active!",
+        instanceId: "primary",
+        state: "coding",
+        bubbleText: "[Antigravity] Watching your workspace...",
         playChime: false,
         chimeKind: null,
         activeApp: "Antigravity.exe",
@@ -256,6 +360,25 @@ export const api = {
       };
     }
     return invoke<PetRuntimeStatus>("get_runtime_status");
+  },
+
+  async getInstanceStatus(instanceId: string): Promise<PetRuntimeStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        instanceId,
+        state: instanceId === "primary" ? "coding" : "celebrate",
+        bubbleText:
+          instanceId === "primary"
+            ? "[Antigravity] Watching Antigravity.exe"
+            : "[Codex] 15 tests passed! Ready to review.",
+        playChime: false,
+        chimeKind: null,
+        activeApp: "Antigravity.exe",
+        dndActive: false,
+        codingStreakSecs: 420,
+      };
+    }
+    return invoke<PetRuntimeStatus>("get_instance_status", { instanceId });
   },
 
   async listRunningApps(): Promise<RunningAppInfo[]> {
@@ -337,7 +460,7 @@ export const api = {
   },
 
   async listPets(): Promise<PetSummary[]> {
-    if (!isTauriRuntime()) return [structuredClone(BROWSER_BUILTIN_PET)];
+    if (!isTauriRuntime()) return structuredClone(BROWSER_BUILTIN_PETS);
     return invoke<PetSummary[]>("list_pets");
   },
 
@@ -358,11 +481,11 @@ export const api = {
   },
 
   async readPetAsset(petId: string, filename: string): Promise<string> {
-    if (petId === "vibe-cat-default") {
-      return `/default-pet/${filename}`;
+    if (BUILTIN_PET_IDS.has(petId)) {
+      return `/builtin-pets/${petId}/${filename}`;
     }
     if (!isTauriRuntime()) {
-      return `/default-pet/${filename}`;
+      return `/builtin-pets/vibe-cat-default/${filename}`;
     }
     return invoke<string>("read_pet_asset", { petId, filename });
   },
@@ -382,7 +505,7 @@ export const api = {
     return invoke<string>("test_ai_connection");
   },
 
-  async chatWithPet(history: ChatMessage[]): Promise<ChatResponse> {
+  async chatWithPet(history: ChatMessage[], instanceId = "primary"): Promise<ChatResponse> {
     if (!isTauriRuntime()) {
       return {
         reply: "Rubber-duck preview: walk me through the bug line by line!",
@@ -390,7 +513,7 @@ export const api = {
         remainingHourlyBudget: 30,
       };
     }
-    return invoke<ChatResponse>("chat_with_pet", { history });
+    return invoke<ChatResponse>("chat_with_pet", { history, instanceId });
   },
 
   async getHookPresets(): Promise<HookPresets> {
@@ -416,9 +539,17 @@ export const api = {
     return invoke("trigger_test_webhook", { payload });
   },
 
-  async triggerManualState(petState: PetState, bubbleText?: string): Promise<void> {
+  async triggerManualState(
+    petState: PetState,
+    bubbleText?: string,
+    instanceId = "primary",
+  ): Promise<void> {
     if (!isTauriRuntime()) return;
-    return invoke("trigger_manual_state", { petState, bubbleText: bubbleText ?? null });
+    return invoke("trigger_manual_state", {
+      petState,
+      bubbleText: bubbleText ?? null,
+      instanceId,
+    });
   },
 
   async resetCodingStreak(): Promise<void> {

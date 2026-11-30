@@ -51,10 +51,19 @@ Click **Pick Active Window (3s)** and switch to Antigravity, a Codex terminal, B
 
 ---
 
-### Pet Studio & Portable `.petpack` Format
-Ships with **Byte the Vibe Cat** (8 pixel-art states: `idle`, `walk`, `coding`, `thinking`, `celebrate`, `error`, `sleep`, `talk`). Clone or import custom **PNG/WebP sprite sheets** or **GIF/APNG** animations, tune FPS & scale live, and share `.petpack` zip bundles.
+### Multi-Pet Squad, 4 Built-in Mascots & Pet Studio (`.petpack`)
+Run **up to 6 independent pets on screen at once** and bind each pet to its own AI agent (e.g. **Byte → Antigravity**, **Spike → OpenAI Codex**, **Quack → Claude Code**). Ships with **4 pixel-art mascots** out of the box (each with 8 states), plus PNG/WebP sprite-sheet & GIF/APNG customization and `.petpack` import/export.
 
-<img src="docs/screenshots/hub-pet-studio.png" alt="VibePet Pet Studio" width="860" />
+| Mascot | Role & Personality |
+| :--- | :--- |
+| **Byte the Vibe Cat** (`vibe-cat-default`) | Calm senior-dev cat with emerald headphones & glowing laptop |
+| **Spike the Hedgecoder** (`spike-hedgehog`) | Upbeat spiky pixel hedgehog with cyan bowtie — ideal for terminal/Codex |
+| **Quack the Rubber Duck** (`mizu-duck`) | Deadpan rubber-duck debugger with cool pixel shades |
+| **Kibo the Shiba** (`pixel-shiba`) | Energetic Shiba Inu with coral scarf & anti-burnout reminders |
+
+> Want to generate your own pet or build a shareable `.petpack`? Read the full [**Pet Roster & Pet Generation Guide (`docs/PET_GUIDE.md`)**](docs/PET_GUIDE.md).
+
+<img src="docs/screenshots/hub-pet-studio.png" alt="VibePet Multi-Pet Squad and Pet Studio with 4 built-in mascots" width="860" />
 
 ---
 
@@ -69,10 +78,10 @@ Supports **Ollama / LM Studio** (100% free & local), **OpenAI-Compatible** (Open
 
 | Pillar | What It Does |
 | :--- | :--- |
-| **Desktop Overlay** | Transparent, draggable, always-on-top pet with hover action strip (`Chat`, `Pat`, `DND`, `Hub`), dismissible speech bubbles, and `Ctrl+Shift+P` quick rubber-duck chat. |
-| **1-Click AI Hooks** | Native loopback webhook (`127.0.0.1:47890/event`) + auto-configured hooks for **Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**, and **Gemini CLI**. |
+| **Multi-Pet Squad Overlay** | Run up to **6 transparent, draggable pets** simultaneously — each independently bound to All Apps, Antigravity, Codex, Claude Code, Cursor, Gemini CLI, or custom scripts. |
+| **1-Click AI Hooks** | Native loopback webhook (`127.0.0.1:47890/event`) + auto-configured PowerShell/Unix hooks for **Antigravity**, **Codex CLI**, **Claude Code**, **Cursor**, and **Gemini CLI**. |
 | **Custom Bind Anything** | Event-driven Win32 `SetWinEventHook` watcher, 3-second active window capture, title-pattern rules, custom CLI agent profiles, and privacy blacklist. |
-| **Pet Studio (`.petpack`)** | Visual PNG/WebP sprite-sheet & GIF/APNG customizer with live preview, FPS/frame controls, persona prompt editor, and zip-safe import/export. |
+| **4 Mascots + `.petpack` Studio** | Built-in Cat, Hedgehog, Rubber Duck, and Shiba Inu + visual PNG/WebP/GIF editor, procedural Python generator (`scripts/generate_assets.py`), and zip-safe `.petpack` sharing. |
 | **Core Sanity Pack** | Coding streak tracker with hydration & 20-20-20 eye-break nudges, manual Do-Not-Disturb, Win32 fullscreen auto-quiet (`SHQueryUserNotificationState`), and gentle Web Audio chimes. |
 
 ---

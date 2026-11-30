@@ -128,11 +128,15 @@ export function HubApp() {
                 </div>
               </div>
             </div>
-            {status.activeApp && (
-              <div className="mt-2.5 truncate rounded-lg bg-[#0e1017] px-2 py-1 font-mono text-[10px] text-[#848ea6]">
-                active: <span className="text-[#dce3f2]">{status.activeApp}</span>
-              </div>
-            )}
+            <div className="mt-2.5 flex items-center justify-between gap-1 rounded-lg bg-[#0e1017] px-2 py-1 font-mono text-[10px] text-[#848ea6]">
+              <span className="truncate">
+                {status.activeApp ? `active: ${status.activeApp}` : "ready"}
+              </span>
+              <span className="shrink-0 text-[#7be495]">
+                {(config.activePets ?? []).filter((s) => s.enabled).length || 1} pet
+                {((config.activePets ?? []).filter((s) => s.enabled).length || 1) > 1 ? "s" : ""}
+              </span>
+            </div>
           </div>
 
           {/* Navigation */}
@@ -217,7 +221,7 @@ export function HubApp() {
               {NAV_ITEMS.find((i) => i.id === tab)?.label}
             </h1>
             <p className="mt-1 text-xs text-[#848ea6]">
-              Open-source local-first desktop pet for vibecoder sanity · v0.2.0
+              Open-source local-first desktop pet for vibecoder sanity · v0.3.0
             </p>
           </header>
 

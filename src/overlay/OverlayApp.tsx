@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   MessageSquare,
@@ -11,6 +11,7 @@ import {
 import { playGentleChime } from "../lib/sound";
 import { api, isTauriRuntime } from "../lib/tauriApi";
 import type {
+  ActivePetSlot,
   AppConfig,
   ChatMessage,
   PetRuntimeStatus,
@@ -18,10 +19,20 @@ import type {
 } from "../types";
 import { SpriteCanvas } from "./SpriteCanvas";
 
+function parseInstanceIdFromHash(): string {
+  const hash = window.location.hash || "";
+  const qIdx = hash.indexOf("?");
+  if (qIdx === -1) return "primary";
+  const params = new URLSearchParams(hash.slice(qIdx + 1));
+  return params.get("instance") || "primary";
+}
+
 export function OverlayApp() {
+  const instanceId = useMemo(() => parseInstanceIdFromHash(), []);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [pets, setPets] = useState<PetSummary[]>([]);
   const [status, setStatus] = useState<PetRuntimeStatus>({
+    instanceId,
     state: "idle",
     bubbleText: null,
     playChime: false,
@@ -51,7 +62,7 @@ export function OverlayApp() {
     Promise.all([
       api.getConfig(),
       api.listPets(),
-      api.getRuntimeStatus(),
+      api.getInstanceStatus(instanceId),
     ]).then(([cfg, petList, rt]) => {
       setConfig(cfg);
       setPets(petList);
@@ -60,6 +71,7 @@ export function OverlayApp() {
     });
 
     api.onStatusChanged((next) => {
+      if ((next.instanceId ?? "primary") !== instanceId) return;
       setStatus(next);
       if (next.bubbleText) {
         setBubbleVisible(true);
@@ -83,8 +95,10 @@ export function OverlayApp() {
     }).then((fn) => (unlistenPets = fn));
 
     api.onSummonQuickChat(() => {
-      setChatOpen(true);
-      setMenuOpen(false);
+      if (instanceId === "primary") {
+        setChatOpen(true);
+        setMenuOpen(false);
+      }
     }).then((fn) => (unlistenSummon = fn));
 
     return () => {
@@ -94,10 +108,26 @@ export function OverlayApp() {
       unlistenPets?.();
       unlistenSummon?.();
     };
-  }, []);
+  }, [instanceId]);
+
+  const slot: ActivePetSlot | null = useMemo(() => {
+    if (!config) return null;
+    const found = (config.activePets ?? []).find(
+      (s) => s.instanceId === instanceId,
+    );
+    if (found) return found;
+    return {
+      instanceId,
+      petId: config.activePetId,
+      label: "VibePet",
+      scale: config.petScale,
+      boundSource: "all",
+      enabled: true,
+    };
+  }, [config, instanceId]);
 
   const activePet =
-    pets.find((p) => p.id === config?.activePetId) ?? pets[0] ?? null;
+    pets.find((p) => p.id === slot?.petId) ?? pets[0] ?? null;
 
   const handleDragStart = (e: React.MouseEvent) => {
     if (e.button !== 0 || !isTauriRuntime()) return;
@@ -126,7 +156,7 @@ export function OverlayApp() {
     setInput("");
     setSending(true);
     try {
-      const res = await api.chatWithPet(nextHistory);
+      const res = await api.chatWithPet(nextHistory, instanceId);
       setChatHistory((prev) => [
         ...prev,
         { role: "assistant", content: res.reply },
@@ -143,12 +173,16 @@ export function OverlayApp() {
   };
 
   const handlePatPet = () => {
-    api.triggerManualState("celebrate", "Purr... keep shipping, you got this!");
+    api.triggerManualState(
+      "celebrate",
+      "Purr... keep shipping, you got this!",
+      instanceId,
+    );
     setBubbleVisible(true);
     setMenuOpen(false);
   };
 
-  if (!activePet || !config) {
+  if (!activePet || !config || !slot) {
     return null;
   }
 
@@ -160,7 +194,7 @@ export function OverlayApp() {
           <div className="mb-2 flex items-center justify-between text-xs text-[#9aa3ba]">
             <span className="flex items-center gap-1.5 font-mono text-[#7be495]">
               <Sparkles className="h-3.5 w-3.5" />
-              {activePet.name}
+              {slot.label || activePet.name}
             </span>
             <button
               onClick={() => setChatOpen(false)}
@@ -215,7 +249,7 @@ export function OverlayApp() {
               setMenuOpen(false);
             }}
             className="rounded-full p-1.5 text-[#7be495] transition hover:bg-[#252a3b]"
-            title="Quick Chat (Ctrl+Shift+P)"
+            title="Quick Chat"
           >
             <MessageSquare className="h-3.5 w-3.5" />
           </button>
@@ -265,9 +299,10 @@ export function OverlayApp() {
           petId={activePet.id}
           manifest={activePet.manifest}
           state={status.dndActive ? "sleep" : status.state}
-          scale={config.petScale}
+          scale={slot.scale}
         />
-        <span className="mt-0.5 rounded-full bg-[#0e1017]/80 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
+        <span className="mt-0.5 rounded-full bg-[#0e1017]/85 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
+          {slot.boundSource !== "all" ? `${slot.boundSource} · ` : ""}
           {status.dndActive ? "dnd · sleep" : status.state}
         </span>
       </div>

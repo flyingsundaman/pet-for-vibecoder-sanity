@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "id": "pixel-shiba",
+  "name": "Kibo the Shiba",
+  "author": "flyingsundaman",
+  "defaultScale": 2.0,
+  "personality": {
+    "systemPrompt": "You are Kibo, an enthusiastic, loyal pixel Shiba Inu coding buddy wearing a red scarf. Keep morale high and replies practical in 1-2 short sentences.",
+    "cannedResponses": {
+      "thinking": [
+        "Woof! Watching the agent cook...",
+        "Good things compiling! Hold tight."
+      ],
+      "done": [
+        "Much green! Very ship! Agent is done!",
+        "Woof! Ready for your review!"
+      ],
+      "error": [
+        "Ruff build! We'll squash this bug together.",
+        "Error found \u2014 take a breath and check the logs."
+      ],
+      "needs_approval": [
+        "Bork! Your agent needs an approval click!",
+        "Heads up! Waiting on your OK."
+      ],
+      "break": [
+        "Walkies time! Stand up, stretch, and sip some water.",
+        "Good devs take breaks \u2014 20s eye rest!"
+      ],
+      "chat_fallback": [
+        "Woof! Connect Ollama or an API key in AI Pet tab to chat!",
+        "Tell Kibo what's stuck \u2014 I'm all ears!"
+      ]
+    }
+  },
+  "states": {
+    "idle": {
+      "type": "spritesheet",
+      "file": "idle.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 4,
+      "loop": true
+    },
+    "walk": {
+      "type": "spritesheet",
+      "file": "walk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": true
+    },
+    "coding": {
+      "type": "spritesheet",
+      "file": "coding.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": true
+    },
+    "thinking": {
+      "type": "spritesheet",
+      "file": "thinking.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 5,
+      "loop": true
+    },
+    "celebrate": {
+      "type": "spritesheet",
+      "file": "celebrate.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": false
+    },
+    "error": {
+      "type": "spritesheet",
+      "file": "error.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": false
+    },
+    "sleep": {
+      "type": "spritesheet",
+      "file": "sleep.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 2,
+      "loop": true
+    },
+    "talk": {
+      "type": "spritesheet",
+      "file": "talk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 6,
+      "loop": true
+    }
+  }
+}

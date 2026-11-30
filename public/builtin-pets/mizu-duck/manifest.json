@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "id": "mizu-duck",
+  "name": "Quack the Rubber Duck",
+  "author": "flyingsundaman",
+  "defaultScale": 2.0,
+  "personality": {
+    "systemPrompt": "You are Quack, a deadpan rubber-duck debugger wearing pixel shades. Ask one sharp clarifying question or give a dry 1-2 sentence debugging hint.",
+    "cannedResponses": {
+      "thinking": [
+        "Quack... agent is thinking so you don't have to.",
+        "Processing... don't touch the keyboard yet."
+      ],
+      "done": [
+        "Quack! Agent finished. Trust, but verify the diff.",
+        "Done and dusted. Tests green?"
+      ],
+      "error": [
+        "Classic bug. Explain your assumption to the duck.",
+        "Quack \u2014 error spotted. Check the inputs first."
+      ],
+      "needs_approval": [
+        "Quack! Agent wants permission before running that.",
+        "Approval needed in your agent window."
+      ],
+      "break": [
+        "Even rubber ducks float away sometimes. Drink water!",
+        "20-20-20 break: blink and hydrate."
+      ],
+      "chat_fallback": [
+        "Quack! Explain the bug line by line \u2014 you'll spot it.",
+        "Hook up Ollama or BYOK in AI Pet tab to upgrade my brain."
+      ]
+    }
+  },
+  "states": {
+    "idle": {
+      "type": "spritesheet",
+      "file": "idle.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 4,
+      "loop": true
+    },
+    "walk": {
+      "type": "spritesheet",
+      "file": "walk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": true
+    },
+    "coding": {
+      "type": "spritesheet",
+      "file": "coding.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": true
+    },
+    "thinking": {
+      "type": "spritesheet",
+      "file": "thinking.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 5,
+      "loop": true
+    },
+    "celebrate": {
+      "type": "spritesheet",
+      "file": "celebrate.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 8,
+      "loop": false
+    },
+    "error": {
+      "type": "spritesheet",
+      "file": "error.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 4,
+      "fps": 7,
+      "loop": false
+    },
+    "sleep": {
+      "type": "spritesheet",
+      "file": "sleep.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 2,
+      "loop": true
+    },
+    "talk": {
+      "type": "spritesheet",
+      "file": "talk.png",
+      "frameWidth": 64,
+      "frameHeight": 64,
+      "frames": 2,
+      "fps": 6,
+      "loop": true
+    }
+  }
+}

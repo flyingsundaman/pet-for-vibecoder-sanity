@@ -119,6 +119,15 @@ export interface CustomAgentBinding {
   bubblePrefix: string | null;
 }
 
+export interface ActivePetSlot {
+  instanceId: string;
+  petId: string;
+  label: string;
+  scale: number;
+  boundSource: string;
+  enabled: boolean;
+}
+
 export interface AppConfig {
   onboardingCompleted: boolean;
   activePetId: string;
@@ -126,6 +135,7 @@ export interface AppConfig {
   overlayVisible: boolean;
   hotkey: string;
   launchAtLogin: boolean;
+  activePets: ActivePetSlot[];
   rules: BindingRule[];
   customAgents: CustomAgentBinding[];
   blacklist: string[];
@@ -167,6 +177,7 @@ export interface IntegrationActionResult {
 }
 
 export interface PetRuntimeStatus {
+  instanceId?: string;
   state: PetState;
   bubbleText: string | null;
   playChime: boolean;
