@@ -290,30 +290,35 @@ export function AiTab({ config, onSave }: AiTabProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={testing}
-              onClick={handleTest}
-              className="flex items-center gap-1.5 rounded-lg border border-[#333950] bg-[#0e1017] px-3.5 py-2 text-xs text-[#6ee2f5] hover:border-[#6ee2f5] disabled:opacity-50"
-            >
-              <Zap className="h-3.5 w-3.5" />
-              {testing ? "Testing..." : "Test Connection"}
-            </button>
-            {testResult && (
-              <span className="font-mono text-xs text-[#dce3f2]">
-                {testResult}
-              </span>
-            )}
-          </div>
+          <button
+            type="button"
+            disabled={testing}
+            onClick={handleTest}
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#333950] bg-[#0e1017] px-3.5 py-2 text-xs text-[#6ee2f5] hover:border-[#6ee2f5] disabled:opacity-50"
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0" />
+            {testing ? "Testing..." : "Test Connection"}
+          </button>
 
           <button
             type="submit"
-            className="rounded-lg bg-[#4fd180] px-5 py-2 text-xs font-semibold text-[#0e1017] transition hover:bg-[#7be495]"
+            className="shrink-0 whitespace-nowrap rounded-lg bg-[#4fd180] px-5 py-2 text-xs font-semibold text-[#0e1017] transition hover:bg-[#7be495]"
           >
             {savedNotice ? "Saved!" : "Save AI Settings"}
           </button>
         </div>
+
+        {testResult && (
+          <div
+            className={`rounded-xl border px-3.5 py-2.5 font-mono text-xs break-words ${
+              testResult.startsWith("Error:")
+                ? "border-[#f46b7d]/40 bg-[#f46b7d]/10 text-[#f46b7d]"
+                : "border-[#4fd180]/40 bg-[#4fd180]/10 text-[#7be495]"
+            }`}
+          >
+            {testResult}
+          </div>
+        )}
       </section>
     </form>
   );

@@ -16,7 +16,10 @@ pub fn build_provider_request(
     system_prompt: &str,
     messages: &[ChatMessage],
 ) -> Result<ProviderRequest, String> {
-    let base = cfg.base_url.trim_end_matches('/');
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("AI Base URL must start with http:// or https://".to_string());
+    }
 
     match cfg.provider {
         AiProvider::OpenaiCompatible => {
@@ -70,10 +73,14 @@ pub fn build_provider_request(
             let key = api_key
                 .filter(|k| !k.trim().is_empty())
                 .ok_or_else(|| "API key required for Gemini".to_string())?;
-            let url = format!(
-                "{base}/v1beta/models/{}:generateContent?key={key}",
-                cfg.model
-            );
+            // Pass API key in x-goog-api-key header instead of query string so URLs/errors never leak secrets
+            let url = if base.contains("aiplatform.googleapis.com") && !base.contains("/models") {
+                format!("{base}/v1/publishers/google/models/{}:generateContent", cfg.model)
+            } else if base.ends_with(":generateContent") {
+                base.to_string()
+            } else {
+                format!("{base}/v1beta/models/{}:generateContent", cfg.model)
+            };
             let contents: Vec<Value> = messages
                 .iter()
                 .map(|m| {
@@ -86,7 +93,7 @@ pub fn build_provider_request(
                 .collect();
             Ok(ProviderRequest {
                 url,
-                headers: vec![],
+                headers: vec![("x-goog-api-key".into(), key.to_string())],
                 body: json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
                     "contents": contents,
@@ -113,6 +120,30 @@ pub fn build_provider_request(
     }
 }
 
+fn truncate_error_body(raw: String) -> String {
+    if raw.chars().count() > 240 {
+        let clipped: String = raw.chars().take(240).collect();
+        format!("{clipped}...")
+    } else {
+        raw
+    }
+}
+
+fn format_network_error(err: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let stripped = err.without_url();
+    let mut parts = vec![stripped.to_string()];
+    let mut source = stripped.source();
+    while let Some(s) = source {
+        let msg = s.to_string();
+        if !parts.iter().any(|p| p == &msg) {
+            parts.push(msg);
+        }
+        source = s.source();
+    }
+    truncate_error_body(parts.join(" -> "))
+}
+
 pub fn parse_provider_response(provider: AiProvider, body: &Value) -> Result<String, String> {
     let text = match provider {
         AiProvider::OpenaiCompatible => body
@@ -127,7 +158,12 @@ pub fn parse_provider_response(provider: AiProvider, body: &Value) -> Result<Str
 
     text.map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Unexpected empty response from provider: {body}"))
+        .ok_or_else(|| {
+            format!(
+                "Unexpected empty response from provider: {}",
+                truncate_error_body(body.to_string())
+            )
+        })
 }
 
 pub async fn send_completion(
@@ -150,15 +186,18 @@ pub async fn send_completion(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("Network request failed: {e}"))?;
+        .map_err(|e| format!("Network request failed: {}", format_network_error(e)))?;
     let status = resp.status();
     let json_val: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Invalid JSON response (HTTP {status}): {e}"))?;
+        .map_err(|e| format!("Invalid JSON response (HTTP {status}): {}", format_network_error(e)))?;
 
     if !status.is_success() {
-        return Err(format!("Provider returned HTTP {status}: {json_val}"));
+        return Err(format!(
+            "Provider returned HTTP {status}: {}",
+            truncate_error_body(json_val.to_string())
+        ));
     }
 
     parse_provider_response(cfg.provider, &json_val)

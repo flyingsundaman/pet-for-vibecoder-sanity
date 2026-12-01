@@ -19,7 +19,7 @@ use models::{
 use os::OsPlatformAdapter;
 use sanity::SanityTracker;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -83,12 +83,30 @@ pub struct AppState {
     pub webhook_tx: mpsc::UnboundedSender<WebhookEventPayload>,
 }
 
-fn active_manifest(data_dir: &PathBuf, pet_id: &str) -> PetManifest {
+fn active_manifest(data_dir: &Path, pet_id: &str) -> PetManifest {
     petpack::list_pets(data_dir)
         .into_iter()
         .find(|p| p.id == pet_id)
         .map(|p| p.manifest)
         .unwrap_or_else(petpack::builtin_default_manifest)
+}
+
+fn sanitize_instance_id(raw: &str, idx: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        if idx == 0 {
+            "primary".to_string()
+        } else {
+            format!("pet-{idx}")
+        }
+    } else {
+        cleaned
+    }
 }
 
 fn effective_slots(cfg: &AppConfig) -> Vec<ActivePetSlot> {
@@ -122,11 +140,11 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
     let slots = effective_slots(cfg);
     let mut active_labels: HashSet<String> = HashSet::new();
 
-    // Determine primary monitor size for clean staggered placement above taskbar
-    let monitor_size = app
+    // Determine primary monitor workArea (above taskbar) for staggered drop-in placement
+    let monitor_metrics = app
         .get_webview_window("overlay")
         .and_then(|w| w.current_monitor().ok().flatten())
-        .map(|m| *m.size());
+        .map(|m| (*m.work_area(), m.scale_factor()));
 
     for (idx, slot) in slots.iter().enumerate() {
         let label = window_label_for_slot(&slot.instance_id);
@@ -160,9 +178,15 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
             .visible(true);
 
         if let Ok(win) = builder.build() {
-            if let Some(size) = monitor_size {
-                let x = (size.width as i32 - 360 - (idx as i32 * 175)).max(40);
-                let y = (size.height as i32 - 390).max(40);
+            if let Some((wa, dpr)) = monitor_metrics {
+                let win_w = (320.0 * dpr) as i32;
+                let win_h = (340.0 * dpr) as i32;
+                let step_x = (175.0 * dpr) as i32;
+                let drop_offset = (100.0 * dpr) as i32;
+                let x = (wa.position.x + wa.size.width as i32 - win_w - (idx as i32 * step_x))
+                    .max(wa.position.x + 20);
+                let y = (wa.position.y + wa.size.height as i32 - win_h - drop_offset)
+                    .max(wa.position.y + 20);
                 let _ = win.set_position(tauri::Position::Physical(
                     tauri::PhysicalPosition::new(x, y),
                 ));
@@ -190,12 +214,28 @@ fn save_app_config(
     state: State<AppState>,
     mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
+    // Clamp numeric settings and sanitize dynamic window instance IDs
+    new_config.pet_scale = new_config.pet_scale.clamp(0.5, 4.0);
+    new_config.sanity.sound_volume = new_config.sanity.sound_volume.clamp(0.0, 1.0);
+    new_config.sanity.break_interval_mins = new_config.sanity.break_interval_mins.clamp(5, 240);
+    new_config.sanity.break_reset_idle_mins = new_config.sanity.break_reset_idle_mins.clamp(1, 60);
+    new_config.ai.max_requests_per_hour = new_config.ai.max_requests_per_hour.clamp(1, 500);
+
     // Keep active_pets non-empty and primary synced with active_pet_id / pet_scale
     if new_config.active_pets.is_empty() {
         new_config.active_pets = models::default_active_pets();
     }
     if new_config.active_pets.len() > MAX_ACTIVE_PETS {
         new_config.active_pets.truncate(MAX_ACTIVE_PETS);
+    }
+    let mut seen_ids = HashSet::new();
+    for (idx, slot) in new_config.active_pets.iter_mut().enumerate() {
+        slot.scale = slot.scale.clamp(0.5, 4.0);
+        let mut safe_id = sanitize_instance_id(&slot.instance_id, idx);
+        while !seen_ids.insert(safe_id.clone()) {
+            safe_id = format!("{safe_id}-{idx}");
+        }
+        slot.instance_id = safe_id;
     }
     if let Some(primary) = new_config
         .active_pets
@@ -211,6 +251,13 @@ fn save_app_config(
     if let Ok(mut tok) = state.webhook_token.write() {
         *tok = new_config.webhook.auth_token.clone();
     }
+    // Keep any already-installed ~/.vibepet helper scripts in sync with webhook port/token
+    let home = integrations::home_dir_or_fallback();
+    integrations::refresh_helper_scripts_if_present(
+        &home,
+        new_config.webhook.port,
+        new_config.webhook.auth_token.as_deref(),
+    );
 
     let autostart = app.autolaunch();
     if new_config.launch_at_login {
@@ -278,7 +325,11 @@ fn export_petpack_file(
     pet_id: String,
     dest_zip: String,
 ) -> Result<String, String> {
-    let pet_dir = petpack::pets_root_dir(&state.data_dir).join(&pet_id);
+    let safe_id = petpack::sanitize_pet_id(&pet_id)?;
+    if petpack::is_builtin_pet_id(&safe_id) {
+        return Err("Clone built-in mascot to a custom pet before exporting.".into());
+    }
+    let pet_dir = petpack::pets_root_dir(&state.data_dir).join(&safe_id);
     petpack::export_petpack(&pet_dir, &PathBuf::from(dest_zip))
 }
 
@@ -674,34 +725,34 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "toggle_pet" => {
                 if let Some(state) = app.try_state::<AppState>() {
-                    let updated = {
-                        let mut cfg = state.config.write().unwrap();
+                    if let Ok(mut cfg) = state.config.write() {
                         cfg.overlay_visible = !cfg.overlay_visible;
                         let _ = config::save_config(&state.data_dir, &cfg);
-                        cfg.clone()
-                    };
-                    sync_pet_windows(app, &updated);
-                    let _ = app.emit("config-updated", &updated);
+                        let updated = cfg.clone();
+                        drop(cfg);
+                        sync_pet_windows(app, &updated);
+                        let _ = app.emit("config-updated", &updated);
+                    }
                 }
             }
             "toggle_dnd" => {
                 if let Some(state) = app.try_state::<AppState>() {
-                    let updated = {
-                        let mut cfg = state.config.write().unwrap();
+                    if let Ok(mut cfg) = state.config.write() {
                         cfg.sanity.dnd_manual = !cfg.sanity.dnd_manual;
                         let _ = config::save_config(&state.data_dir, &cfg);
-                        cfg.clone()
-                    };
-                    if let Ok(mut rt) = state.runtime.lock() {
-                        rt.status.dnd_active = updated.sanity.dnd_manual;
-                        for st in rt.instance_statuses.values_mut() {
-                            st.dnd_active = updated.sanity.dnd_manual;
+                        let updated = cfg.clone();
+                        drop(cfg);
+                        if let Ok(mut rt) = state.runtime.lock() {
+                            rt.status.dnd_active = updated.sanity.dnd_manual;
+                            for st in rt.instance_statuses.values_mut() {
+                                st.dnd_active = updated.sanity.dnd_manual;
+                            }
+                            for st in rt.instance_statuses.values() {
+                                emit_status(app, st);
+                            }
                         }
-                        for st in rt.instance_statuses.values() {
-                            emit_status(app, st);
-                        }
+                        let _ = app.emit("config-updated", &updated);
                     }
-                    let _ = app.emit("config-updated", &updated);
                 }
             }
             "quit" => {
@@ -975,12 +1026,18 @@ pub fn run() {
                 webhook::spawn_webhook_server(webhook_port, wh_state);
             });
 
-            // Position primary overlay neatly above bottom-right taskbar
+            // Position primary overlay slightly above bottom-right taskbar so it lands smoothly with gravity
             if let Some(overlay) = handle.get_webview_window("overlay") {
                 if let Ok(Some(monitor)) = overlay.current_monitor() {
-                    let size = monitor.size();
-                    let x = (size.width as i32 - 360).max(40);
-                    let y = (size.height as i32 - 390).max(40);
+                    let wa = monitor.work_area();
+                    let dpr = monitor.scale_factor();
+                    let win_w = (320.0 * dpr) as i32;
+                    let win_h = (340.0 * dpr) as i32;
+                    let drop_offset = (100.0 * dpr) as i32;
+                    let x = (wa.position.x + wa.size.width as i32 - win_w - (40.0 * dpr) as i32)
+                        .max(wa.position.x + 20);
+                    let y = (wa.position.y + wa.size.height as i32 - win_h - drop_offset)
+                        .max(wa.position.y + 20);
                     let _ = overlay.set_position(tauri::Position::Physical(
                         tauri::PhysicalPosition::new(x, y),
                     ));

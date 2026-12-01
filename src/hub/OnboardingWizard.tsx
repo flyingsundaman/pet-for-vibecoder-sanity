@@ -200,7 +200,7 @@ export function OnboardingWizard({
           {step === 2 && (
             <div className="space-y-3">
               <p className="text-sm text-[#b7c0d6]">
-                Choose apps that put Byte in{" "}
+                Choose apps that put {activePet?.name.split(" ")[0] ?? "your pet"} in{" "}
                 <span className="font-mono text-[#6ee2f5]">coding</span> mode.
                 You can also use the 3-second{" "}
                 <strong className="text-white">Pick Active Window</strong>{" "}
@@ -247,8 +247,9 @@ export function OnboardingWizard({
             <div className="space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs leading-relaxed text-[#b7c0d6]">
-                  Connect your installed AI coding tools in 1 click so Byte reacts
-                  live when agents think, finish, or ask approval:
+                  Connect your installed AI coding tools in 1 click so{" "}
+                  {activePet?.name.split(" ")[0] ?? "your pet"} reacts live when
+                  agents think, finish, or ask approval:
                 </p>
                 <button
                   type="button"

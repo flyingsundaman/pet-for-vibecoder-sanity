@@ -73,7 +73,7 @@ pub fn evaluate_active_window(
         })
         .collect();
 
-    matching.sort_by(|a, b| b.priority.cmp(&a.priority));
+    matching.sort_by_key(|a| std::cmp::Reverse(a.priority));
 
     if let Some(best) = matching.first() {
         WindowEvaluation {

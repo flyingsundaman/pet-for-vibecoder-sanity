@@ -102,7 +102,7 @@ export function PetStudioTab({
     const defaultSources = ["all", "codex", "antigravity", "claude-code", "cursor", "gemini-cli"];
     const nextSource = defaultSources[activeSlots.length % defaultSources.length];
     const newSlot: ActivePetSlot = {
-      instanceId: `pet-${Date.now().toString().slice(-4)}`,
+      instanceId: `pet-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 4)}`,
       petId: nextMascot?.id ?? "vibe-cat-default",
       label: `${nextMascot?.name.split(" ")[0] ?? "Pet"} · ${nextSource}`,
       scale: 2.0,
@@ -273,15 +273,39 @@ export function PetStudioTab({
               coding agent (e.g. Byte → Antigravity, Spike → Codex).
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => handleAddDesktopPet()}
-            disabled={activeSlots.length >= MAX_DESKTOP_PETS}
-            className="flex items-center gap-1.5 rounded-lg bg-[#4fd180] px-3.5 py-2 text-xs font-semibold text-[#0e1017] transition hover:bg-[#7be495] disabled:opacity-50"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add Pet to Desktop
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#252a3b] bg-[#0e1017] px-2.5 py-1.5 text-xs text-[#dce3f2]">
+              <input
+                type="checkbox"
+                checked={config.gravityEnabled ?? true}
+                onChange={(e) =>
+                  onSaveConfig({ ...config, gravityEnabled: e.target.checked })
+                }
+                className="h-3.5 w-3.5 accent-[#4fd180]"
+              />
+              Gravity
+            </label>
+            <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#252a3b] bg-[#0e1017] px-2.5 py-1.5 text-xs text-[#dce3f2]">
+              <input
+                type="checkbox"
+                checked={config.roamingEnabled ?? true}
+                onChange={(e) =>
+                  onSaveConfig({ ...config, roamingEnabled: e.target.checked })
+                }
+                className="h-3.5 w-3.5 accent-[#4fd180]"
+              />
+              Auto-Walk
+            </label>
+            <button
+              type="button"
+              onClick={() => handleAddDesktopPet()}
+              disabled={activeSlots.length >= MAX_DESKTOP_PETS}
+              className="flex items-center gap-1.5 rounded-lg bg-[#4fd180] px-3.5 py-2 text-xs font-semibold text-[#0e1017] transition hover:bg-[#7be495] disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Pet to Desktop
+            </button>
+          </div>
         </div>
 
         {notice && (

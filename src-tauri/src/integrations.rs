@@ -37,6 +37,25 @@ pub fn vibepet_scripts_dir(home: &Path) -> PathBuf {
     home.join(".vibepet")
 }
 
+/// Escapes a string for PowerShell single-quoted literals (never expands `$`, backticks, or `"`)
+/// and strips control characters / newlines.
+fn ps_single_quote(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    format!("'{}'", cleaned.replace('\'', "''"))
+}
+
+/// Escapes a string for POSIX sh single-quoted literals and strips control characters / newlines.
+fn sh_single_quote(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    format!("'{}'", cleaned.replace('\'', "'\\''"))
+}
+
 /// Writes cross-platform, silent, zero-dependency notifier helper scripts into `~/.vibepet/`.
 /// Passing `-JsonOut` (or `--json-out`) emits `{}` to stdout so strict JSON-hook agents
 /// (Gemini CLI, Antigravity CLI, Cursor) never fail hook parsing.
@@ -49,23 +68,25 @@ pub fn ensure_helper_scripts(
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create ~/.vibepet dir: {e}"))?;
 
     let token_val = token.unwrap_or("").trim();
+    let ps_token = ps_single_quote(token_val);
 
     let ps1_path = dir.join("notify.ps1");
     let ps1_content = format!(
         r#"param(
-  [string]$Source = "cli",
-  [string]$Event = "done",
-  [string]$Message = "",
+  [string]$Source = 'cli',
+  [string]$Event = 'done',
+  [string]$Message = '',
   [switch]$JsonOut
 )
-$ErrorActionPreference = "SilentlyContinue"
-$headers = @{{ "Content-Type" = "application/json" }}
-if ("{token_val}" -ne "") {{ $headers["X-Pet-Token"] = "{token_val}" }}
+$ErrorActionPreference = 'SilentlyContinue'
+$headers = @{{ 'Content-Type' = 'application/json' }}
+$token = {ps_token}
+if ($token -ne '') {{ $headers['X-Pet-Token'] = $token }}
 $body = @{{ source = $Source; event = $Event; message = $Message }} | ConvertTo-Json -Compress
 try {{
-  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:{port}/event" -Headers $headers -Body $body -TimeoutSec 2 | Out-Null
+  Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:{port}/event' -Headers $headers -Body $body -TimeoutSec 2 | Out-Null
 }} catch {{}}
-if ($JsonOut) {{ Write-Output "{{}}" }}
+if ($JsonOut) {{ Write-Output '{{}}' }}
 "#
     );
     fs::write(&ps1_path, ps1_content)
@@ -74,31 +95,32 @@ if ($JsonOut) {{ Write-Output "{{}}" }}
     // Dedicated Codex CLI notify handler (parses argv JSON sent by `codex`)
     let codex_ps1_path = dir.join("codex-notify.ps1");
     let codex_ps1_content = format!(
-        r#"param([string]$Payload = "")
-$ErrorActionPreference = "SilentlyContinue"
-$ev = "done"
-$msg = "Codex finished a turn!"
+        r#"param([string]$Payload = '')
+$ErrorActionPreference = 'SilentlyContinue'
+$ev = 'done'
+$msg = 'Codex finished a turn!'
 try {{
   if ($Payload) {{
     $obj = $Payload | ConvertFrom-Json
-    if ($obj.type -match "approval") {{
-      $ev = "needs_approval"
-      $msg = "Codex needs your approval!"
-    }} elseif ($obj.type -match "error|fail") {{
-      $ev = "error"
-      $msg = "Codex hit an error."
-    }} elseif ($obj."last-assistant-message") {{
-      $raw = [string]$obj."last-assistant-message"
-      if ($raw.Length -gt 90) {{ $raw = $raw.Substring(0, 90) + "..." }}
-      $msg = "Codex: " + $raw
+    if ($obj.type -match 'approval') {{
+      $ev = 'needs_approval'
+      $msg = 'Codex needs your approval!'
+    }} elseif ($obj.type -match 'error|fail') {{
+      $ev = 'error'
+      $msg = 'Codex hit an error.'
+    }} elseif ($obj.'last-assistant-message') {{
+      $raw = [string]$obj.'last-assistant-message'
+      if ($raw.Length -gt 90) {{ $raw = $raw.Substring(0, 90) + '...' }}
+      $msg = 'Codex: ' + $raw
     }}
   }}
 }} catch {{}}
-$headers = @{{ "Content-Type" = "application/json" }}
-if ("{token_val}" -ne "") {{ $headers["X-Pet-Token"] = "{token_val}" }}
-$body = @{{ source = "codex"; event = $ev; message = $msg }} | ConvertTo-Json -Compress
+$headers = @{{ 'Content-Type' = 'application/json' }}
+$token = {ps_token}
+if ($token -ne '') {{ $headers['X-Pet-Token'] = $token }}
+$body = @{{ source = 'codex'; event = $ev; message = $msg }} | ConvertTo-Json -Compress
 try {{
-  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:{port}/event" -Headers $headers -Body $body -TimeoutSec 2 | Out-Null
+  Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:{port}/event' -Headers $headers -Body $body -TimeoutSec 2 | Out-Null
 }} catch {{}}
 "#
     );
@@ -106,10 +128,10 @@ try {{
         .map_err(|e| format!("Cannot write codex-notify.ps1: {e}"))?;
 
     let sh_path = dir.join("notify.sh");
-    let sh_token = if token_val.is_empty() {
-        String::new()
+    let sh_token_line = if token_val.is_empty() {
+        "TOKEN=''".to_string()
     } else {
-        format!(" -H \"X-Pet-Token: {token_val}\"")
+        format!("TOKEN={}", sh_single_quote(token_val))
     };
     let sh_content = format!(
         r#"#!/usr/bin/env sh
@@ -117,9 +139,24 @@ SOURCE="${{1:-cli}}"
 EVENT="${{2:-done}}"
 MSG="${{3:-}}"
 JSON_OUT="${{4:-}}"
-curl -s -m 2 -X POST "http://127.0.0.1:{port}/event" \
-  -H "Content-Type: application/json"{sh_token} \
-  -d "{{\"source\":\"$SOURCE\",\"event\":\"$EVENT\",\"message\":\"$MSG\"}}" >/dev/null 2>&1 || true
+{sh_token_line}
+json_escape() {{
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
+}}
+ESC_SRC="$(json_escape "$SOURCE")"
+ESC_EVT="$(json_escape "$EVENT")"
+ESC_MSG="$(json_escape "$MSG")"
+PAYLOAD="{{\"source\":\"$ESC_SRC\",\"event\":\"$ESC_EVT\",\"message\":\"$ESC_MSG\"}}"
+if [ -n "$TOKEN" ]; then
+  curl -s -m 2 -X POST "http://127.0.0.1:{port}/event" \
+    -H "Content-Type: application/json" \
+    -H "X-Pet-Token: $TOKEN" \
+    -d "$PAYLOAD" >/dev/null 2>&1 || true
+else
+  curl -s -m 2 -X POST "http://127.0.0.1:{port}/event" \
+    -H "Content-Type: application/json" \
+    -d "$PAYLOAD" >/dev/null 2>&1 || true
+fi
 if [ "$JSON_OUT" = "--json-out" ]; then
   printf '{{}}\n'
 fi
@@ -140,6 +177,13 @@ fi
     Ok((ps1_path, codex_ps1_path, sh_path))
 }
 
+/// Refreshes existing `~/.vibepet` notifier scripts when the user updates webhook port/token.
+pub fn refresh_helper_scripts_if_present(home: &Path, port: u16, token: Option<&str>) {
+    if vibepet_scripts_dir(home).exists() {
+        let _ = ensure_helper_scripts(home, port, token);
+    }
+}
+
 fn build_hook_command(
     home: &Path,
     source: &str,
@@ -152,22 +196,22 @@ fn build_hook_command(
         let ps1 = scripts_dir.join("notify.ps1");
         let json_flag = if json_out { " -JsonOut" } else { "" };
         format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Source \"{}\" -Event \"{}\" -Message \"{}\"{}",
-            ps1.display(),
-            source,
-            event,
-            message,
+            "powershell -NoProfile -ExecutionPolicy Bypass -File {} -Source {} -Event {} -Message {}{}",
+            ps_single_quote(&ps1.to_string_lossy()),
+            ps_single_quote(source),
+            ps_single_quote(event),
+            ps_single_quote(message),
             json_flag
         )
     } else {
         let sh = scripts_dir.join("notify.sh");
         let json_flag = if json_out { " --json-out" } else { "" };
         format!(
-            "\"{}\" \"{}\" \"{}\" \"{}\"{}",
-            sh.display(),
-            source,
-            event,
-            message,
+            "{} {} {} {}{}",
+            sh_single_quote(&sh.to_string_lossy()),
+            sh_single_quote(source),
+            sh_single_quote(event),
+            sh_single_quote(message),
             json_flag
         )
     }
@@ -675,5 +719,23 @@ mod tests {
         assert!(!codex_after.contains("notify = ["));
         assert!(codex_after.contains("model = \"gpt-5-codex\""));
         assert!(codex_after.contains("[tui]"));
+    }
+
+    #[test]
+    fn escapes_shell_and_powershell_metacharacters_in_tokens_and_commands() {
+        let dir = tempdir().unwrap();
+        let malicious_token = "tok'$(calc);`whoami`\nrm -rf /";
+        let (ps1, _, sh) = ensure_helper_scripts(dir.path(), 47890, Some(malicious_token)).unwrap();
+
+        let ps1_raw = fs::read_to_string(ps1).unwrap();
+        assert!(ps1_raw.contains("$token = 'tok''$(calc);`whoami`rm -rf /'"));
+        assert!(!ps1_raw.contains("\nrm -rf /"));
+
+        let sh_raw = fs::read_to_string(sh).unwrap();
+        assert!(sh_raw.contains("TOKEN='tok'\\''$(calc);`whoami`rm -rf /'"));
+
+        let cmd = build_custom_agent_command(dir.path(), "my'agent", "done", "hi $(id)");
+        assert!(!cmd.contains("\"hi $(id)\""));
+        assert!(cmd.contains("hi $(id)"));
     }
 }

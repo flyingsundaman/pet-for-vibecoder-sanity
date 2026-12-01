@@ -1,6 +1,11 @@
 {
   "name": "pet-for-vibecoder-sanity",
-  "version": "0.4.1",
+  "version": "0.4.2",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flyingsundaman/pet-for-vibecoder-sanity.git"
+  },
   "private": true,
   "type": "module",
   "scripts": {
@@ -33,6 +38,6 @@
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.6",
-    "vitest": "^2.1.8"
+    "vitest": "^5.1.2"
   }
 }

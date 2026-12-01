@@ -33,7 +33,7 @@ export function SpriteCanvas({
         if (!cancelled) setAssetSrc(src);
       })
       .catch(() => {
-        if (!cancelled) setAssetSrc(`/default-pet/idle.png`);
+        if (!cancelled) setAssetSrc(`/builtin-pets/vibe-cat-default/idle.png`);
       });
     return () => {
       cancelled = true;
@@ -48,8 +48,6 @@ export function SpriteCanvas({
     if (!ctx) return;
 
     const img = new Image();
-    img.src = assetSrc;
-
     let rafId = 0;
     let startTime = performance.now();
 
@@ -73,16 +71,21 @@ export function SpriteCanvas({
       rafId = requestAnimationFrame(render);
     };
 
-    img.onload = () => {
+    const startLoop = () => {
+      if (rafId) return;
       startTime = performance.now();
       rafId = requestAnimationFrame(render);
     };
 
+    img.onload = startLoop;
+    img.src = assetSrc;
+
     if (img.complete && img.naturalWidth > 0) {
-      rafId = requestAnimationFrame(render);
+      startLoop();
     }
 
     return () => {
+      img.onload = null;
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [anim, assetSrc, scale]);

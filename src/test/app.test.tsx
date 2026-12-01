@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  createInitialPhysicsBody,
+  stepPetPhysics,
+  type DesktopBounds,
+} from "../lib/petPhysics";
 import { computeSpriteSlice, formatStreakDuration } from "../lib/spriteMath";
 import { api } from "../lib/tauriApi";
 import { BindingsTab } from "../hub/BindingsTab";
@@ -236,4 +241,70 @@ describe("HubApp in-app updater", () => {
     getCfgSpy.mockRestore();
   });
 });
+
+describe("petPhysics gravity & autonomous roaming", () => {
+  const bounds: DesktopBounds = {
+    minX: 0,
+    maxX: 1000,
+    minY: 0,
+    floorY: 700,
+    scaleFactor: 1,
+  };
+
+  it("drops a mid-air pet with gravity until it lands cleanly on the taskbar floor", () => {
+    let body = createInitialPhysicsBody(400, 100, false, () => 0.5);
+    let sawBounce = false;
+
+    for (let i = 0; i < 120; i++) {
+      const res = stepPetPhysics(
+        body,
+        bounds,
+        { gravityEnabled: true, roamingEnabled: false, paused: false },
+        0.033,
+        () => 0.5,
+      );
+      body = res.body;
+      if (body.vy < 0) sawBounce = true;
+    }
+
+    expect(sawBounce).toBe(true);
+    expect(body.grounded).toBe(true);
+    expect(body.y).toBe(bounds.floorY);
+    expect(body.vy).toBe(0);
+  });
+
+  it("strolls autonomously along the floor, turns around at screen edges, and pauses on hover", () => {
+    let body = createInitialPhysicsBody(980, 700, true, () => 0.1);
+    body.mode = "walk";
+    body.modeTimerSecs = 5;
+    body.facingLeft = false; // walking toward right edge
+
+    // Walk into right edge -> should clamp and reverse direction to facingLeft=true
+    for (let i = 0; i < 30; i++) {
+      const res = stepPetPhysics(
+        body,
+        bounds,
+        { gravityEnabled: true, roamingEnabled: true, paused: false },
+        0.033,
+        () => 0.5,
+      );
+      body = res.body;
+    }
+    expect(body.x).toBeLessThanOrEqual(bounds.maxX);
+    expect(body.facingLeft).toBe(true);
+
+    // Pause immediately when cursor hovers pet
+    const xBeforePause = body.x;
+    const pausedStep = stepPetPhysics(
+      body,
+      bounds,
+      { gravityEnabled: true, roamingEnabled: true, paused: true },
+      0.033,
+      () => 0.5,
+    );
+    expect(pausedStep.walking).toBe(false);
+    expect(pausedStep.body.x).toBe(xBeforePause);
+  });
+});
+
 

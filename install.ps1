@@ -1,4 +1,4 @@
-# VibePet 1-Line Windows Installer (Rate-limit-free via github.com web releases)
+# VibePet 1-Line Windows Installer (Rate-limit-free + SHA-256 verified)
 # Usage: irm https://raw.githubusercontent.com/flyingsundaman/pet-for-vibecoder-sanity/main/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
@@ -52,13 +52,37 @@ $AssetName = "VibePet_${Version}_x64-setup.exe"
 $DownloadUrl = "https://github.com/$Repo/releases/download/$Tag/$AssetName"
 $TempFile = Join-Path $env:TEMP $AssetName
 
-Write-Host "  Downloading $AssetName ($Tag)..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempFile -UseBasicParsing -Headers @{ "User-Agent" = "VibePet-Installer" }
+# Fetch official SHA-256 digest from rate-limit-free expanded_assets fragment
+$ExpectedSha = $null
+try {
+    $ExpandedHtml = (Invoke-WebRequest -Uri "https://github.com/$Repo/releases/expanded_assets/$Tag" -UseBasicParsing -Headers @{ "User-Agent" = "VibePet-Installer" }).Content
+    $EscapedName = [Regex]::Escape($AssetName)
+    if ($ExpandedHtml -match "$EscapedName[\s\S]{0,2500}?sha256:([0-9a-fA-F]{64})") {
+        $ExpectedSha = $Matches[1].ToLowerInvariant()
+    }
+} catch {
+    $ExpectedSha = $null
+}
 
-Write-Host "  Installing VibePet..." -ForegroundColor Cyan
-Get-Process -Name "VibePet" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 400
-Start-Process -FilePath $TempFile -ArgumentList "/S" -Wait
+Write-Host "  Downloading $AssetName ($Tag)..." -ForegroundColor Cyan
+try {
+    Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempFile -UseBasicParsing -Headers @{ "User-Agent" = "VibePet-Installer" }
+
+    if ($ExpectedSha) {
+        $ActualSha = (Get-FileHash -Path $TempFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualSha -ne $ExpectedSha) {
+            throw "SHA-256 checksum mismatch! Expected $ExpectedSha, got $ActualSha. Installation aborted."
+        }
+        Write-Host "  Verified SHA-256 checksum." -ForegroundColor DarkGreen
+    }
+
+    Write-Host "  Installing VibePet..." -ForegroundColor Cyan
+    Get-Process -Name "VibePet" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    Start-Process -FilePath $TempFile -ArgumentList "/S" -Wait
+} finally {
+    Remove-Item -Path $TempFile -Force -ErrorAction SilentlyContinue
+}
 
 # Launch VibePet right after install
 $InstalledExe = Join-Path $env:LOCALAPPDATA "VibePet\VibePet.exe"
@@ -69,6 +93,5 @@ if (Test-Path $InstalledExe) {
     Write-Host "  Installed! Open 'VibePet' from your Start Menu." -ForegroundColor Green
 }
 
-Remove-Item -Path $TempFile -ErrorAction SilentlyContinue
 Write-Host "  Done! Press Ctrl+Shift+P anytime to chat with your pet." -ForegroundColor DarkGray
 Write-Host ""

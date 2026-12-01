@@ -1,8 +1,10 @@
 [package]
 name = "pet-for-vibecoder-sanity"
-version = "0.4.1"
+version = "0.4.2"
 description = "Lightweight desktop pet companion for vibecoder sanity"
 authors = ["flyingsundaman"]
+license = "MIT"
+repository = "https://github.com/flyingsundaman/pet-for-vibecoder-sanity"
 edition = "2021"
 
 [lib]
@@ -23,7 +25,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 axum = "0.7"
 tower-http = { version = "0.6", features = ["cors"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "charset", "system-proxy", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 dirs = "5"

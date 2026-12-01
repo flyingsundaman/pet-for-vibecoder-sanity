@@ -133,6 +133,8 @@ export interface AppConfig {
   activePetId: string;
   petScale: number;
   overlayVisible: boolean;
+  gravityEnabled?: boolean;
+  roamingEnabled?: boolean;
   hotkey: string;
   launchAtLogin: boolean;
   activePets: ActivePetSlot[];

@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  currentMonitor,
+  getCurrentWindow,
+  PhysicalPosition,
+} from "@tauri-apps/api/window";
 import {
   MessageSquare,
   Moon,
@@ -8,6 +12,12 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import {
+  createInitialPhysicsBody,
+  stepPetPhysics,
+  type DesktopBounds,
+  type PetPhysicsBody,
+} from "../lib/petPhysics";
 import { playGentleChime } from "../lib/sound";
 import { api, isTauriRuntime } from "../lib/tauriApi";
 import type {
@@ -15,6 +25,7 @@ import type {
   AppConfig,
   ChatMessage,
   PetRuntimeStatus,
+  PetState,
   PetSummary,
 } from "../types";
 import { SpriteCanvas } from "./SpriteCanvas";
@@ -46,11 +57,27 @@ export function OverlayApp() {
   const [chatOpen, setChatOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPinned, setMenuPinned] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const [isWalking, setIsWalking] = useState(false);
+  const [facingLeft, setFacingLeft] = useState(false);
   const [input, setInput] = useState("");
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
+
   const dismissTimer = useRef<number | null>(null);
   const menuCloseTimer = useRef<number | null>(null);
+
+  // Physics loop refs (kept out of React render cycle for 0-jank 30Hz motion)
+  const draggingRef = useRef(false);
+  const dragMovedAtRef = useRef(0);
+  const lastProgrammaticPosRef = useRef<{ x: number; y: number } | null>(null);
+  const bodyRef = useRef<PetPhysicsBody | null>(null);
+  const boundsRef = useRef<DesktopBounds | null>(null);
+  const physicsCfgRef = useRef({
+    gravityEnabled: true,
+    roamingEnabled: true,
+    paused: false,
+  });
 
   const clearMenuCloseTimer = () => {
     if (menuCloseTimer.current) {
@@ -61,12 +88,14 @@ export function OverlayApp() {
 
   const handleHoverEnter = () => {
     clearMenuCloseTimer();
+    setIsHovered(true);
     if (!chatOpen) {
       setMenuOpen(true);
     }
   };
 
   const handleHoverLeave = () => {
+    setIsHovered(false);
     if (menuPinned) return;
     clearMenuCloseTimer();
     menuCloseTimer.current = window.setTimeout(() => {
@@ -79,6 +108,32 @@ export function OverlayApp() {
     setMenuPinned(false);
     setMenuOpen(false);
   };
+
+  // Keep live physics pause/toggle flags synced with React state
+  useEffect(() => {
+    const busyOrAsleep =
+      status.dndActive ||
+      status.state === "sleep" ||
+      status.state === "thinking" ||
+      status.state === "celebrate" ||
+      status.state === "error" ||
+      status.state === "talk";
+
+    physicsCfgRef.current = {
+      gravityEnabled: config?.gravityEnabled ?? true,
+      roamingEnabled: config?.roamingEnabled ?? true,
+      paused: isHovered || menuOpen || menuPinned || chatOpen || busyOrAsleep,
+    };
+  }, [
+    config?.gravityEnabled,
+    config?.roamingEnabled,
+    isHovered,
+    menuOpen,
+    menuPinned,
+    chatOpen,
+    status.dndActive,
+    status.state,
+  ]);
 
   useEffect(() => {
     document.body.classList.add("overlay-mode");
@@ -141,6 +196,164 @@ export function OverlayApp() {
     };
   }, [instanceId]);
 
+  // Desktop Gravity & Autonomous Taskbar Roaming Loop (Tauri desktop runtime only)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const win = getCurrentWindow();
+    let active = true;
+    let unlistenMoved: (() => void) | undefined;
+    let tickInFlight = false;
+    let lastTickMs = performance.now();
+    let monitorRefreshCounter = 0;
+
+    const refreshMonitorBounds = async () => {
+      try {
+        const [monitor, size] = await Promise.all([
+          currentMonitor(),
+          win.outerSize(),
+        ]);
+        if (!monitor || !active) return;
+        const dpr = monitor.scaleFactor || 1;
+        const wa = monitor.workArea ?? {
+          position: monitor.position,
+          size: monitor.size,
+        };
+        // Window has pb-2 (8px logical) beneath feet; slight offset seats feet flush on taskbar
+        const feetOffset = Math.round(10 * dpr);
+        const horizontalMargin = Math.round(16 * dpr);
+        boundsRef.current = {
+          minX: wa.position.x - horizontalMargin,
+          maxX: wa.position.x + wa.size.width - size.width + horizontalMargin,
+          minY: wa.position.y,
+          floorY: wa.position.y + wa.size.height - size.height + feetOffset,
+          scaleFactor: dpr,
+        };
+      } catch {
+        // Ignore transient monitor query failures (e.g., locked desktop / sleep)
+      }
+    };
+
+    const init = async () => {
+      await refreshMonitorBounds();
+      try {
+        const pos = await win.outerPosition();
+        if (!active) return;
+        const floorY = boundsRef.current?.floorY ?? pos.y;
+        const grounded = pos.y >= floorY - 2;
+        bodyRef.current = createInitialPhysicsBody(pos.x, pos.y, grounded);
+        setFacingLeft(bodyRef.current.facingLeft);
+      } catch {
+        // Ignore if window closed during init
+      }
+    };
+
+    init();
+
+    win
+      .onMoved(({ payload }) => {
+        const lastProg = lastProgrammaticPosRef.current;
+        const wasProgrammatic =
+          lastProg !== null &&
+          Math.abs(payload.x - lastProg.x) <= 2 &&
+          Math.abs(payload.y - lastProg.y) <= 2;
+
+        if (!wasProgrammatic) {
+          dragMovedAtRef.current = performance.now();
+          if (bodyRef.current) {
+            bodyRef.current = {
+              ...bodyRef.current,
+              x: payload.x,
+              y: payload.y,
+              vx: 0,
+              vy: 0,
+              grounded: false,
+            };
+          }
+        }
+      })
+      .then((fn) => {
+        if (active) unlistenMoved = fn;
+        else fn();
+      });
+
+    const intervalId = window.setInterval(async () => {
+      if (!active || tickInFlight) return;
+      const now = performance.now();
+      const dt = Math.min((now - lastTickMs) / 1000, 0.08);
+      lastTickMs = now;
+
+      // Refresh monitor bounds periodically in case user moves pet across monitors or docks taskbar
+      monitorRefreshCounter += 1;
+      if (monitorRefreshCounter >= 90) {
+        monitorRefreshCounter = 0;
+        await refreshMonitorBounds();
+      }
+
+      if (!bodyRef.current || !boundsRef.current) return;
+
+      // Release drag lock once OS drag settles
+      if (draggingRef.current) {
+        if (now - dragMovedAtRef.current > 180) {
+          try {
+            const actual = await win.outerPosition();
+            if (!active) return;
+            await refreshMonitorBounds();
+            if (bodyRef.current) {
+              bodyRef.current = {
+                ...bodyRef.current,
+                x: actual.x,
+                y: actual.y,
+                vx: 0,
+                vy: 0,
+                grounded: false,
+                mode: "rest",
+                modeTimerSecs: 2.2,
+              };
+            }
+          } catch {
+            // Ignore transient read error
+          }
+          draggingRef.current = false;
+        } else {
+          return;
+        }
+      }
+
+      const step = stepPetPhysics(
+        bodyRef.current,
+        boundsRef.current,
+        physicsCfgRef.current,
+        dt,
+      );
+      bodyRef.current = step.body;
+
+      setIsWalking((prev) => (prev === step.walking ? prev : step.walking));
+      setFacingLeft((prev) =>
+        prev === step.body.facingLeft ? prev : step.body.facingLeft,
+      );
+
+      if (step.moved) {
+        tickInFlight = true;
+        const targetX = Math.round(step.body.x);
+        const targetY = Math.round(step.body.y);
+        lastProgrammaticPosRef.current = { x: targetX, y: targetY };
+        try {
+          await win.setPosition(new PhysicalPosition(targetX, targetY));
+        } catch {
+          // Ignore if window hidden or closing
+        } finally {
+          tickInFlight = false;
+        }
+      }
+    }, 33);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      unlistenMoved?.();
+    };
+  }, []);
+
   const slot: ActivePetSlot | null = useMemo(() => {
     if (!config) return null;
     const found = (config.activePets ?? []).find(
@@ -162,7 +375,14 @@ export function OverlayApp() {
 
   const handleDragStart = (e: React.MouseEvent) => {
     if (e.button !== 0 || !isTauriRuntime()) return;
-    getCurrentWindow().startDragging().catch(() => {});
+    draggingRef.current = true;
+    dragMovedAtRef.current = performance.now();
+    setIsWalking(false);
+    getCurrentWindow()
+      .startDragging()
+      .catch(() => {
+        draggingRef.current = false;
+      });
   };
 
   const handleToggleDnd = async () => {
@@ -218,8 +438,14 @@ export function OverlayApp() {
     return null;
   }
 
+  const renderedState: PetState = status.dndActive
+    ? "sleep"
+    : isWalking && (status.state === "idle" || status.state === "coding")
+      ? "walk"
+      : status.state;
+
   return (
-    <div className="relative flex h-full w-full flex-col items-center justify-end p-3 select-none">
+    <div className="relative flex h-full w-full flex-col items-center justify-end px-3 pt-3 pb-2 select-none">
       {/* Speech Bubble or Inline Quick Chat */}
       {chatOpen ? (
         <div className="mb-2 w-full max-w-[290px] rounded-2xl border border-[#333950] bg-[#151822]/95 p-3 text-[#e6ebf5] shadow-2xl backdrop-blur-md">
@@ -353,22 +579,27 @@ export function OverlayApp() {
               return next;
             });
           }}
-          title="Drag to move • Double-click to chat • Hover or Right-click to pin quick menu"
-          className="flex cursor-grab flex-col items-center active:cursor-grabbing"
+          title="Drag & drop (with gravity!) • Double-click to chat • Hover or Right-click to pin menu"
+          className="relative flex cursor-grab flex-col items-center active:cursor-grabbing"
         >
-          <SpriteCanvas
-            petId={activePet.id}
-            manifest={activePet.manifest}
-            state={status.dndActive ? "sleep" : status.state}
-            scale={slot.scale}
-          />
-          <span className="mt-0.5 rounded-full bg-[#0e1017]/85 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
+          <div
+            className={`transition-transform duration-150 ${
+              facingLeft && isWalking ? "-scale-x-100" : ""
+            }`}
+          >
+            <SpriteCanvas
+              petId={activePet.id}
+              manifest={activePet.manifest}
+              state={renderedState}
+              scale={slot.scale}
+            />
+          </div>
+          <span className="pointer-events-none absolute -bottom-1 whitespace-nowrap rounded-full bg-[#0e1017]/90 px-2 py-0.5 font-mono text-[10px] text-[#9aa3ba] opacity-0 transition group-hover:opacity-100">
             {slot.boundSource !== "all" ? `${slot.boundSource} · ` : ""}
-            {status.dndActive ? "dnd · sleep" : status.state}
+            {status.dndActive ? "dnd · sleep" : renderedState}
           </span>
         </div>
       </div>
     </div>
   );
 }
-

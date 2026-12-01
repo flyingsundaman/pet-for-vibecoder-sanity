@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PetState {
+    #[default]
     Idle,
     Walk,
     Coding,
@@ -12,12 +13,6 @@ pub enum PetState {
     Error,
     Sleep,
     Talk,
-}
-
-impl Default for PetState {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -234,6 +229,10 @@ pub struct AppConfig {
     pub active_pet_id: String,
     pub pet_scale: f32,
     pub overlay_visible: bool,
+    #[serde(default = "default_true")]
+    pub gravity_enabled: bool,
+    #[serde(default = "default_true")]
+    pub roaming_enabled: bool,
     pub hotkey: String,
     pub launch_at_login: bool,
     #[serde(default = "default_active_pets")]
@@ -254,6 +253,8 @@ impl Default for AppConfig {
             active_pet_id: "vibe-cat-default".to_string(),
             pet_scale: 2.0,
             overlay_visible: true,
+            gravity_enabled: true,
+            roaming_enabled: true,
             hotkey: "CommandOrControl+Shift+P".to_string(),
             launch_at_login: false,
             active_pets: default_active_pets(),

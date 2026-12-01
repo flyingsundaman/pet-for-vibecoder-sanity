@@ -1,7 +1,7 @@
 use crate::models::WebhookEventPayload;
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -12,7 +12,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::CorsLayer;
+
+const MAX_WEBHOOK_BODY_BYTES: usize = 16 * 1024;
+const MAX_SOURCE_CHARS: usize = 64;
+const MAX_MESSAGE_CHARS: usize = 400;
 
 #[derive(Clone)]
 pub struct WebhookServerState {
@@ -27,15 +31,47 @@ pub struct WebhookAck {
     pub received: String,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 pub fn build_router(state: WebhookServerState) -> Router {
+    // Only allow local Tauri/dev browser origins (CLI tools/hooks do not use CORS)
+    let allowed_origins = [
+        HeaderValue::from_static("http://localhost:1420"),
+        HeaderValue::from_static("http://127.0.0.1:1420"),
+        HeaderValue::from_static("http://tauri.localhost"),
+        HeaderValue::from_static("https://tauri.localhost"),
+        HeaderValue::from_static("tauri://localhost"),
+    ];
+
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(allowed_origins)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::HeaderName::from_static("x-pet-token"),
+        ]);
 
     Router::new()
         .route("/health", get(health_handler))
         .route("/event", post(event_handler))
+        .layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES))
         .layer(cors)
         .with_state(state)
 }
@@ -50,7 +86,7 @@ async fn health_handler() -> Json<Value> {
 async fn event_handler(
     State(state): State<WebhookServerState>,
     headers: HeaderMap,
-    Json(payload): Json<WebhookEventPayload>,
+    Json(mut payload): Json<WebhookEventPayload>,
 ) -> Result<Json<WebhookAck>, (StatusCode, Json<Value>)> {
     if let Ok(guard) = state.auth_token.read() {
         if let Some(expected) = guard.as_ref().filter(|t| !t.trim().is_empty()) {
@@ -58,7 +94,7 @@ async fn event_handler(
                 .get("x-pet-token")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if provided != expected {
+            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
                 return Err((
                     StatusCode::UNAUTHORIZED,
                     Json(json!({ "ok": false, "error": "Invalid X-Pet-Token" })),
@@ -66,6 +102,11 @@ async fn event_handler(
             }
         }
     }
+
+    payload.source = truncate_chars(payload.source.trim(), MAX_SOURCE_CHARS);
+    payload.message = payload
+        .message
+        .map(|m| truncate_chars(m.trim(), MAX_MESSAGE_CHARS));
 
     let source = payload.source.clone();
     state.tx.send(payload).map_err(|_| {
@@ -113,13 +154,24 @@ pub fn claude_settings_default_path() -> PathBuf {
         .join("settings.json")
 }
 
+fn sanitize_single_line_token(token: &str) -> String {
+    token
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\'' | '"' | '`' | '$'))
+        .collect()
+}
+
 fn build_hook_cmd(port: u16, token: Option<&str>, event: &str, message: &str) -> String {
-    let token_header = match token.filter(|t| !t.trim().is_empty()) {
-        Some(t) => format!(" -H \"X-Pet-Token: {t}\""),
+    let token_header = match token
+        .map(sanitize_single_line_token)
+        .filter(|t| !t.is_empty())
+    {
+        Some(t) => format!(" -H 'X-Pet-Token: {t}'"),
         None => String::new(),
     };
     format!(
-        "curl -s -X POST http://127.0.0.1:{port}/event -H \"Content-Type: application/json\"{token_header} -d \"{{\\\"source\\\":\\\"claude-code\\\",\\\"event\\\":\\\"{event}\\\",\\\"message\\\":\\\"{message}\\\"}}\" > /dev/null 2>&1 || true"
+        "curl -s -X POST http://127.0.0.1:{port}/event -H 'Content-Type: application/json'{token_header} -d '{{\"source\":\"claude-code\",\"event\":\"{event}\",\"message\":\"{message}\"}}' > /dev/null 2>&1 || true"
     )
 }
 

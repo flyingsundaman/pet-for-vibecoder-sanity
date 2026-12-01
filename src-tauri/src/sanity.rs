@@ -95,8 +95,10 @@ mod tests {
     #[test]
     fn triggers_break_nudge_at_threshold_and_respects_dnd() {
         let mut tracker = SanityTracker::new();
-        let mut cfg = SanityConfig::default();
-        cfg.break_interval_mins = 1; // 60s for test
+        let mut cfg = SanityConfig {
+            break_interval_mins: 1, // 60s for test
+            ..Default::default()
+        };
 
         assert!(tracker.tick(30, true, false, &cfg, None).is_none());
         let nudge = tracker.tick(30, true, false, &cfg, None);
@@ -114,9 +116,11 @@ mod tests {
     #[test]
     fn resets_coding_streak_after_idle_break() {
         let mut tracker = SanityTracker::new();
-        let mut cfg = SanityConfig::default();
-        cfg.break_interval_mins = 10;
-        cfg.break_reset_idle_mins = 2;
+        let cfg = SanityConfig {
+            break_interval_mins: 10,
+            break_reset_idle_mins: 2,
+            ..Default::default()
+        };
 
         tracker.tick(300, true, false, &cfg, None);
         assert_eq!(tracker.coding_streak_secs, 300);

@@ -431,13 +431,18 @@ async fn download_and_verify_installer(
 
     emit_progress(app, "verifying", Some(100), "Verifying SHA-256 checksum...");
     let actual_sha = format_hex_lower(&hasher.finalize());
-    if let Some(expected) = info.expected_sha256.as_deref() {
-        if !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = std::fs::remove_file(&target_path);
-            return Err(format!(
-                "SHA-256 mismatch! Expected {expected}, got {actual_sha}. Download aborted."
-            ));
-        }
+    let expected = info.expected_sha256.as_deref().ok_or_else(|| {
+        let _ = std::fs::remove_file(&target_path);
+        format!(
+            "Refusing unverified silent install: SHA-256 digest unavailable. Download manually from {}",
+            info.release_url
+        )
+    })?;
+    if !actual_sha.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(&target_path);
+        return Err(format!(
+            "SHA-256 mismatch! Expected {expected}, got {actual_sha}. Download aborted."
+        ));
     }
 
     Ok(target_path)
@@ -445,12 +450,23 @@ async fn download_and_verify_installer(
 
 pub async fn download_and_launch_update(app: &AppHandle) -> Result<String, String> {
     emit_progress(app, "checking", None, "Checking latest release...");
-    let info = check_latest_release().await?;
+    let mut info = check_latest_release().await?;
     if !info.update_available {
         return Ok(format!(
             "Already on the latest version (v{}).",
             info.current_version
         ));
+    }
+
+    // If web expanded_assets didn't yield a SHA-256 digest, attempt API fallback so checksum verification stays mandatory
+    if info.expected_sha256.is_none() {
+        if let Ok(client) = build_http_client() {
+            if let Ok(api_info) = check_latest_via_api(&client).await {
+                if api_info.expected_sha256.is_some() {
+                    info = api_info;
+                }
+            }
+        }
     }
 
     if !cfg!(target_os = "windows") {

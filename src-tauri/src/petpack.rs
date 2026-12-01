@@ -15,6 +15,8 @@ pub const BUILTIN_PET_IDS: &[&str] = &[
     "pixel-shiba",
 ];
 const MAX_PETPACK_FILE_BYTES: u64 = 15 * 1024 * 1024; // 15 MB per file
+const MAX_PETPACK_TOTAL_BYTES: u64 = 32 * 1024 * 1024; // 32 MB total decompressed
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024; // 256 KB manifest cap
 const MAX_PETPACK_ENTRIES: usize = 64;
 const ALLOWED_EXTENSIONS: &[&str] = &["png", "webp", "gif", "apng", "wav", "ogg", "json"];
 
@@ -254,7 +256,7 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Invalid .petpack zip archive: {e}"))?;
 
-    if archive.len() == 0 || archive.len() > MAX_PETPACK_ENTRIES {
+    if archive.is_empty() || archive.len() > MAX_PETPACK_ENTRIES {
         return Err(format!(
             "Petpack must contain between 1 and {MAX_PETPACK_ENTRIES} files"
         ));
@@ -262,8 +264,9 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
 
     // First validate all entries against zip-slip, extension whitelist, and size limits
     let mut manifest_raw: Option<String> = None;
+    let mut declared_total: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed reading zip entry: {e}"))?;
         if entry.is_dir() {
@@ -284,6 +287,10 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
         if entry.size() > MAX_PETPACK_FILE_BYTES {
             return Err(format!("Entry '{}' exceeds 15 MB limit", entry.name()));
         }
+        declared_total = declared_total.saturating_add(entry.size());
+        if declared_total > MAX_PETPACK_TOTAL_BYTES {
+            return Err("Petpack total extracted size exceeds 32 MB limit".into());
+        }
         let ext = safe_path
             .extension()
             .and_then(|e| e.to_str())
@@ -294,10 +301,14 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
         }
 
         if safe_path.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
+            let mut limited = entry.take(MAX_MANIFEST_BYTES + 1);
             let mut s = String::new();
-            entry
+            limited
                 .read_to_string(&mut s)
                 .map_err(|e| format!("Cannot read manifest.json: {e}"))?;
+            if s.len() as u64 > MAX_MANIFEST_BYTES {
+                return Err("manifest.json exceeds 256 KB limit".into());
+            }
             manifest_raw = Some(s);
         }
     }
@@ -318,8 +329,9 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
     let dest_dir = pets_root_dir(app_data_dir).join(&manifest.id);
     fs::create_dir_all(&dest_dir).map_err(|e| format!("Cannot create pet directory: {e}"))?;
 
+    let mut actual_total: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed extracting zip entry: {e}"))?;
         if entry.is_dir() {
@@ -332,8 +344,20 @@ pub fn import_petpack(zip_path: &Path, app_data_dir: &Path) -> Result<PetSummary
         let out_path = dest_dir.join(safe_name);
         let mut out_file =
             File::create(&out_path).map_err(|e| format!("Failed creating extracted file: {e}"))?;
-        std::io::copy(&mut entry, &mut out_file)
+        let mut limited = entry.take(MAX_PETPACK_FILE_BYTES + 1);
+        let written = std::io::copy(&mut limited, &mut out_file)
             .map_err(|e| format!("Failed writing extracted file: {e}"))?;
+        if written > MAX_PETPACK_FILE_BYTES {
+            drop(out_file);
+            let _ = fs::remove_dir_all(&dest_dir);
+            return Err("Security error: extracted file exceeded 15 MB limit".into());
+        }
+        actual_total = actual_total.saturating_add(written);
+        if actual_total > MAX_PETPACK_TOTAL_BYTES {
+            drop(out_file);
+            let _ = fs::remove_dir_all(&dest_dir);
+            return Err("Security error: total extracted petpack exceeded 32 MB limit".into());
+        }
     }
 
     // Rewrite normalized manifest.json
@@ -535,5 +559,22 @@ mod tests {
             .join("pixel-fox")
             .join("idle.gif")
             .exists());
+    }
+
+    #[test]
+    fn rejects_oversized_manifest_in_petpack() {
+        let dir = tempdir().unwrap();
+        let big_zip = dir.path().join("huge-manifest.petpack");
+        {
+            let file = File::create(&big_zip).unwrap();
+            let mut zw = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("manifest.json", opts).unwrap();
+            let huge = "a".repeat((MAX_MANIFEST_BYTES as usize) + 1024);
+            zw.write_all(huge.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let err = import_petpack(&big_zip, dir.path()).unwrap_err();
+        assert!(err.contains("256 KB"));
     }
 }

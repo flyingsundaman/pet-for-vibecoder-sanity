@@ -224,6 +224,17 @@ mod tests {
         };
         let req = providers::build_provider_request(&gemini_cfg, Some("gem-key"), "sys", &msgs).unwrap();
         assert!(req.url.contains("gemini-2.0-flash:generateContent"));
+        assert!(!req.url.contains("gem-key"), "Gemini API key must never appear in URL");
+        assert!(req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-goog-api-key" && v == "gem-key"));
+
+        let bad_url_cfg = AiConfig {
+            base_url: "file:///etc/passwd".into(),
+            ..AiConfig::default()
+        };
+        assert!(providers::build_provider_request(&bad_url_cfg, None, "sys", &msgs).is_err());
 
         let ollama_cfg = AiConfig::default();
         let req = providers::build_provider_request(&ollama_cfg, None, "sys", &msgs).unwrap();

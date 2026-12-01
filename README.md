@@ -8,6 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/flyingsundaman/pet-for-vibecoder-sanity?color=4fd180&style=flat-square)](https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest)
 [![CI & Windows Release](https://img.shields.io/github/actions/workflow/status/flyingsundaman/pet-for-vibecoder-sanity/ci-release.yml?style=flat-square)](https://github.com/flyingsundaman/pet-for-vibecoder-sanity/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-4fd180?style=flat-square)](LICENSE)
 ![Tauri v2](https://img.shields.io/badge/Tauri-v2-6ee2f5?style=flat-square)
 ![Windows First](https://img.shields.io/badge/OS-Windows%2010%2F11%20(Cross--Platform%20Ready)-252a3b?style=flat-square)
 
@@ -113,3 +114,10 @@ cd src-tauri && cargo test
 # Run full Tauri desktop app locally (Windows)
 pnpm tauri dev
 ```
+
+---
+
+## License
+
+Released under the [**MIT License**](LICENSE) © 2026 [flyingsundaman](https://github.com/flyingsundaman).
+

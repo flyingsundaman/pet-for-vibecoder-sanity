@@ -54,6 +54,7 @@ export function HooksTab({ config, onSave }: HooksTabProps) {
   };
 
   useEffect(() => {
+    setTokenInput(config.webhook.authToken ?? "");
     refreshAll();
   }, [config.webhook.port, config.webhook.authToken]);
 
@@ -481,6 +482,7 @@ export function HooksTab({ config, onSave }: HooksTabProps) {
 
         <form onSubmit={handleSaveToken} className="mb-4 flex flex-wrap items-center gap-2">
           <input
+            type="password"
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
             placeholder="Optional X-Pet-Token secret (leave empty for zero-friction localhost)"

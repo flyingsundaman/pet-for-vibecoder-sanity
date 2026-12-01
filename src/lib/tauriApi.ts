@@ -147,6 +147,8 @@ const BROWSER_DEFAULT_CONFIG: AppConfig = {
   activePetId: "vibe-cat-default",
   petScale: 2.0,
   overlayVisible: true,
+  gravityEnabled: true,
+  roamingEnabled: true,
   hotkey: "CommandOrControl+Shift+P",
   launchAtLogin: false,
   activePets: [
@@ -565,15 +567,15 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.4.1";
+    if (!isTauriRuntime()) return "0.4.2";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        currentVersion: "0.4.1",
-        latestVersion: "0.4.1",
+        currentVersion: "0.4.2",
+        latestVersion: "0.4.2",
         updateAvailable: false,
         releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
         releaseNotes: "",
