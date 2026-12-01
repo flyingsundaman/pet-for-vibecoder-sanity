@@ -242,3 +242,11 @@ export interface UpdateProgressEvent {
   message: string;
 }
 
+export interface OverlayHitRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+

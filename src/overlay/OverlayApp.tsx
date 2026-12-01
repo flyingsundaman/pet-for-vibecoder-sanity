@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   currentMonitor,
   getCurrentWindow,
@@ -24,6 +24,7 @@ import type {
   ActivePetSlot,
   AppConfig,
   ChatMessage,
+  OverlayHitRect,
   PetRuntimeStatus,
   PetState,
   PetSummary,
@@ -66,6 +67,14 @@ export function OverlayApp() {
 
   const dismissTimer = useRef<number | null>(null);
   const menuCloseTimer = useRef<number | null>(null);
+  const menuPinnedRef = useRef(false);
+
+  // Interactive DOM refs measured for pixel-accurate click-through hit-testing
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const spriteHitboxRef = useRef<HTMLDivElement | null>(null);
+  const quickMenuRef = useRef<HTMLDivElement | null>(null);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
+  const quickChatRef = useRef<HTMLDivElement | null>(null);
 
   // Physics loop refs (kept out of React render cycle for 0-jank 30Hz motion)
   const draggingRef = useRef(false);
@@ -78,6 +87,37 @@ export function OverlayApp() {
     roamingEnabled: true,
     paused: false,
   });
+
+  useEffect(() => {
+    menuPinnedRef.current = menuPinned;
+  }, [menuPinned]);
+
+  const syncHitRects = useCallback(
+    (forceInteractive?: boolean) => {
+      const nodes = [
+        spriteHitboxRef.current,
+        quickMenuRef.current,
+        bubbleRef.current,
+        quickChatRef.current,
+      ];
+      const rects: OverlayHitRect[] = [];
+      for (const el of nodes) {
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          rects.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+        }
+      }
+      api
+        .setOverlayHitRects(
+          instanceId,
+          rects,
+          forceInteractive ?? draggingRef.current,
+        )
+        .catch(() => {});
+    },
+    [instanceId],
+  );
 
   const clearMenuCloseTimer = () => {
     if (menuCloseTimer.current) {
@@ -96,15 +136,18 @@ export function OverlayApp() {
 
   const handleHoverLeave = () => {
     setIsHovered(false);
-    if (menuPinned) return;
+    if (menuPinnedRef.current) return;
     clearMenuCloseTimer();
     menuCloseTimer.current = window.setTimeout(() => {
-      setMenuOpen(false);
+      if (!menuPinnedRef.current) {
+        setMenuOpen(false);
+      }
     }, 450);
   };
 
   const closeMenu = () => {
     clearMenuCloseTimer();
+    menuPinnedRef.current = false;
     setMenuPinned(false);
     setMenuOpen(false);
   };
@@ -143,6 +186,7 @@ export function OverlayApp() {
     let unlistenCfg: (() => void) | undefined;
     let unlistenPets: (() => void) | undefined;
     let unlistenSummon: (() => void) | undefined;
+    let unlistenPointerLeft: (() => void) | undefined;
 
     Promise.all([
       api.getConfig(),
@@ -152,7 +196,13 @@ export function OverlayApp() {
       setConfig(cfg);
       setPets(petList);
       setStatus(rt);
-      if (rt.bubbleText) setBubbleVisible(true);
+      if (rt.bubbleText) {
+        setBubbleVisible(true);
+        if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
+        dismissTimer.current = window.setTimeout(() => {
+          setBubbleVisible(false);
+        }, 9000);
+      }
     });
 
     api.onStatusChanged((next) => {
@@ -186,6 +236,12 @@ export function OverlayApp() {
       }
     }).then((fn) => (unlistenSummon = fn));
 
+    api.onOverlayPointerLeft((leftInstanceId) => {
+      if (leftInstanceId === instanceId) {
+        handleHoverLeave();
+      }
+    }).then((fn) => (unlistenPointerLeft = fn));
+
     return () => {
       if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
       clearMenuCloseTimer();
@@ -193,6 +249,7 @@ export function OverlayApp() {
       unlistenCfg?.();
       unlistenPets?.();
       unlistenSummon?.();
+      unlistenPointerLeft?.();
     };
   }, [instanceId]);
 
@@ -314,6 +371,7 @@ export function OverlayApp() {
             // Ignore transient read error
           }
           draggingRef.current = false;
+          syncHitRects(false);
         } else {
           return;
         }
@@ -347,12 +405,21 @@ export function OverlayApp() {
       }
     }, 33);
 
+    const handleWindowMouseUp = () => {
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        syncHitRects(false);
+      }
+    };
+    window.addEventListener("mouseup", handleWindowMouseUp);
+
     return () => {
       active = false;
       window.clearInterval(intervalId);
+      window.removeEventListener("mouseup", handleWindowMouseUp);
       unlistenMoved?.();
     };
-  }, []);
+  }, [syncHitRects]);
 
   const slot: ActivePetSlot | null = useMemo(() => {
     if (!config) return null;
@@ -373,15 +440,43 @@ export function OverlayApp() {
   const activePet =
     pets.find((p) => p.id === slot?.petId) ?? pets[0] ?? null;
 
+  // Report live interactive DOM rects to Rust so empty transparent pixels stay click-through
+  useEffect(() => {
+    if (!activePet || !config || !slot) return;
+    syncHitRects();
+    const rafId = window.requestAnimationFrame(() => syncHitRects());
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && rootRef.current) {
+      observer = new ResizeObserver(() => syncHitRects());
+      observer.observe(rootRef.current);
+    }
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
+  }, [
+    syncHitRects,
+    activePet,
+    config,
+    slot,
+    menuOpen,
+    menuPinned,
+    chatOpen,
+    bubbleVisible,
+    status.bubbleText,
+  ]);
+
   const handleDragStart = (e: React.MouseEvent) => {
     if (e.button !== 0 || !isTauriRuntime()) return;
     draggingRef.current = true;
     dragMovedAtRef.current = performance.now();
     setIsWalking(false);
+    syncHitRects(true);
     getCurrentWindow()
       .startDragging()
       .catch(() => {
         draggingRef.current = false;
+        syncHitRects(false);
       });
   };
 
@@ -445,10 +540,17 @@ export function OverlayApp() {
       : status.state;
 
   return (
-    <div className="relative flex h-full w-full flex-col items-center justify-end px-3 pt-3 pb-2 select-none">
+    <div
+      ref={rootRef}
+      className="relative flex h-full w-full flex-col items-center justify-end px-3 pt-3 pb-2 select-none"
+    >
       {/* Speech Bubble or Inline Quick Chat */}
       {chatOpen ? (
-        <div className="mb-2 w-full max-w-[290px] rounded-2xl border border-[#333950] bg-[#151822]/95 p-3 text-[#e6ebf5] shadow-2xl backdrop-blur-md">
+        <div
+          ref={quickChatRef}
+          data-testid="pet-quick-chat"
+          className="mb-2 w-full max-w-[290px] rounded-2xl border border-[#333950] bg-[#151822]/95 p-3 text-[#e6ebf5] shadow-2xl backdrop-blur-md"
+        >
           <div className="mb-2 flex items-center justify-between text-xs text-[#9aa3ba]">
             <span className="flex items-center gap-1.5 font-mono text-[#7be495]">
               <Sparkles className="h-3.5 w-3.5" />
@@ -489,6 +591,8 @@ export function OverlayApp() {
         bubbleVisible &&
         status.bubbleText && (
           <div
+            ref={bubbleRef}
+            data-testid="pet-speech-bubble"
             onClick={() => setBubbleVisible(false)}
             title="Click to dismiss"
             className="mb-2 max-w-[270px] cursor-pointer rounded-2xl rounded-bl-sm border border-[#333950] bg-[#151822]/95 px-3 py-2 text-xs leading-relaxed text-[#e6ebf5] shadow-xl backdrop-blur-md transition hover:border-[#7be495]/60"
@@ -508,6 +612,7 @@ export function OverlayApp() {
         {/* Quick Action Strip with zero-gap pb-2 hover bridge */}
         {(menuOpen || menuPinned) && !chatOpen && (
           <div
+            ref={quickMenuRef}
             data-testid="pet-quick-menu"
             onMouseEnter={handleHoverEnter}
             onMouseDown={(e) => e.stopPropagation()}
@@ -564,6 +669,7 @@ export function OverlayApp() {
 
         {/* Interactive Pet Sprite */}
         <div
+          ref={spriteHitboxRef}
           data-testid="pet-sprite-hitbox"
           onMouseDown={handleDragStart}
           onDoubleClick={() => {
@@ -575,6 +681,7 @@ export function OverlayApp() {
             clearMenuCloseTimer();
             setMenuPinned((prev) => {
               const next = !prev;
+              menuPinnedRef.current = next;
               setMenuOpen(next);
               return next;
             });

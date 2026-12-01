@@ -13,8 +13,8 @@ use ai::AiBudgetGuard;
 use integrations::{IntegrationActionResult, IntegrationStatus};
 use models::{
     ActivePetSlot, ActiveWindowInfo, AiProvider, AppConfig, BindingRule, ChatMessage, ChatResponse,
-    PetManifest, PetRuntimeStatus, PetState, PetSummary, RuleAction, RuleMatch, RunningAppInfo,
-    WebhookEventPayload,
+    OverlayHitRect, PetManifest, PetRuntimeStatus, PetState, PetSummary, RuleAction, RuleMatch,
+    RunningAppInfo, WebhookEventPayload,
 };
 use os::OsPlatformAdapter;
 use sanity::SanityTracker;
@@ -32,6 +32,13 @@ use tokio::sync::mpsc;
 use webhook::{HookPresets, WebhookServerState};
 
 const MAX_ACTIVE_PETS: usize = 6;
+
+#[derive(Debug, Clone, Default)]
+pub struct OverlayHitRegion {
+    pub rects: Vec<OverlayHitRect>,
+    pub force_interactive: bool,
+    pub last_ignore: Option<bool>,
+}
 
 pub struct RuntimeMemory {
     pub current_window: Option<ActiveWindowInfo>,
@@ -81,6 +88,7 @@ pub struct AppState {
     pub runtime: Mutex<RuntimeMemory>,
     pub os_adapter: Box<dyn OsPlatformAdapter>,
     pub webhook_tx: mpsc::UnboundedSender<WebhookEventPayload>,
+    pub overlay_hit_regions: RwLock<HashMap<String, OverlayHitRegion>>,
 }
 
 fn active_manifest(data_dir: &Path, pet_id: &str) -> PetManifest {
@@ -178,6 +186,7 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
             .visible(true);
 
         if let Ok(win) = builder.build() {
+            let _ = win.set_ignore_cursor_events(true);
             if let Some((wa, dpr)) = monitor_metrics {
                 let win_w = (320.0 * dpr) as i32;
                 let win_h = (340.0 * dpr) as i32;
@@ -199,6 +208,13 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
     for (label, win) in app.webview_windows() {
         if label.starts_with("overlay-") && !active_labels.contains(&label) {
             let _ = win.close();
+            if let Some(instance_id) = label.strip_prefix("overlay-") {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut regions) = state.overlay_hit_regions.write() {
+                        regions.remove(instance_id);
+                    }
+                }
+            }
         }
     }
 }
@@ -688,6 +704,34 @@ fn open_hub_window(app: AppHandle) {
 }
 
 #[tauri::command]
+fn set_overlay_hit_rects(
+    state: State<AppState>,
+    instance_id: String,
+    rects: Vec<OverlayHitRect>,
+    force_interactive: Option<bool>,
+) {
+    let sanitized: Vec<OverlayHitRect> = rects
+        .into_iter()
+        .filter(|r| {
+            r.x.is_finite()
+                && r.y.is_finite()
+                && r.width.is_finite()
+                && r.height.is_finite()
+                && r.width > 0.0
+                && r.height > 0.0
+        })
+        .take(8)
+        .collect();
+    if let Ok(mut map) = state.overlay_hit_regions.write() {
+        let entry = map.entry(instance_id).or_default();
+        entry.rects = sanitized;
+        if let Some(force) = force_interactive {
+            entry.force_interactive = force;
+        }
+    }
+}
+
+#[tauri::command]
 fn get_app_version() -> String {
     updater::CURRENT_VERSION.to_string()
 }
@@ -966,6 +1010,75 @@ fn spawn_background_loops(
             };
         }
     });
+
+    // 4. Pixel-Accurate Click-Through Hit-Testing Loop (25ms cadence)
+    // Empty transparent regions around and above each pet stay click-through (WS_EX_TRANSPARENT)
+    // while flipping interactive immediately when the cursor enters a live UI element.
+    let app_hit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(25));
+        loop {
+            interval.tick().await;
+            let Some(state) = app_hit.try_state::<AppState>() else {
+                continue;
+            };
+            for (label, win) in app_hit.webview_windows() {
+                if label != "overlay" && !label.starts_with("overlay-") {
+                    continue;
+                }
+                if !win.is_visible().unwrap_or(false) {
+                    continue;
+                }
+
+                let instance_id = if label == "overlay" {
+                    "primary"
+                } else {
+                    label.strip_prefix("overlay-").unwrap_or("primary")
+                };
+
+                let (rects, force_interactive, prev_ignore) = state
+                    .overlay_hit_regions
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(instance_id).cloned())
+                    .map(|r| (r.rects, r.force_interactive, r.last_ignore))
+                    .unwrap_or_default();
+
+                let want_ignore = if force_interactive {
+                    false
+                } else {
+                    let Ok(cursor) = win.cursor_position() else {
+                        continue;
+                    };
+                    let Ok(pos) = win.inner_position().or_else(|_| win.outer_position()) else {
+                        continue;
+                    };
+                    let dpr = win.scale_factor().unwrap_or(1.0).max(0.5);
+                    let lx = (cursor.x - pos.x as f64) / dpr;
+                    let ly = (cursor.y - pos.y as f64) / dpr;
+
+                    let inside = if rects.is_empty() {
+                        models::point_in_hit_rects(lx, ly, &[models::default_sprite_hit_rect()], 4.0)
+                    } else {
+                        models::point_in_hit_rects(lx, ly, &rects, 4.0)
+                    };
+                    !inside
+                };
+
+                if prev_ignore != Some(want_ignore)
+                    && win.set_ignore_cursor_events(want_ignore).is_ok()
+                {
+                    if let Ok(mut map) = state.overlay_hit_regions.write() {
+                        map.entry(instance_id.to_string()).or_default().last_ignore =
+                            Some(want_ignore);
+                    }
+                    if prev_ignore == Some(false) && want_ignore {
+                        let _ = app_hit.emit("overlay-pointer-left", instance_id);
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -988,6 +1101,7 @@ pub fn run() {
         runtime: Mutex::new(RuntimeMemory::default()),
         os_adapter,
         webhook_tx: hook_tx.clone(),
+        overlay_hit_regions: RwLock::new(HashMap::new()),
     };
 
     tauri::Builder::default()
@@ -1003,6 +1117,13 @@ pub fn run() {
                     if event.state() == ShortcutState::Pressed {
                         if let Some(overlay) = app.get_webview_window("overlay") {
                             let _ = overlay.show();
+                            let _ = overlay.set_ignore_cursor_events(false);
+                            if let Some(state) = app.try_state::<AppState>() {
+                                if let Ok(mut map) = state.overlay_hit_regions.write() {
+                                    map.entry("primary".to_string()).or_default().last_ignore =
+                                        Some(false);
+                                }
+                            }
                             let _ = overlay.set_focus();
                         }
                         let _ = app.emit("summon-quick-chat", ());
@@ -1028,6 +1149,7 @@ pub fn run() {
 
             // Position primary overlay slightly above bottom-right taskbar so it lands smoothly with gravity
             if let Some(overlay) = handle.get_webview_window("overlay") {
+                let _ = overlay.set_ignore_cursor_events(true);
                 if let Ok(Some(monitor)) = overlay.current_monitor() {
                     let wa = monitor.work_area();
                     let dpr = monitor.scale_factor();
@@ -1102,6 +1224,7 @@ pub fn run() {
             trigger_manual_state,
             reset_coding_streak,
             open_hub_window,
+            set_overlay_hit_rects,
             get_app_version,
             check_for_updates,
             install_app_update,

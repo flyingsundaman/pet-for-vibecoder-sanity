@@ -501,3 +501,62 @@ pub struct ChatResponse {
     pub used_fallback: bool,
     pub remaining_hourly_budget: u32,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayHitRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn default_sprite_hit_rect() -> OverlayHitRect {
+    OverlayHitRect {
+        x: 96.0,
+        y: 204.0,
+        width: 128.0,
+        height: 128.0,
+    }
+}
+
+/// Returns true iff logical cursor `(lx, ly)` lies within any active interactive DOM rect.
+pub fn point_in_hit_rects(lx: f64, ly: f64, rects: &[OverlayHitRect], pad: f64) -> bool {
+    rects.iter().any(|r| {
+        r.width > 0.0
+            && r.height > 0.0
+            && lx >= r.x - pad
+            && lx <= r.x + r.width + pad
+            && ly >= r.y - pad
+            && ly <= r.y + r.height + pad
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_area_above_pet_is_click_through_while_sprite_and_menu_are_interactive() {
+        let sprite = default_sprite_hit_rect();
+        // Empty transparent area above the pet (e.g. WhatsApp message box) -> NOT interactive
+        assert!(!point_in_hit_rects(160.0, 120.0, &[sprite], 4.0));
+        // Left/right empty margins beside pet -> NOT interactive
+        assert!(!point_in_hit_rects(20.0, 260.0, &[sprite], 4.0));
+        assert!(!point_in_hit_rects(300.0, 260.0, &[sprite], 4.0));
+        // Directly on the pet sprite -> interactive
+        assert!(point_in_hit_rects(160.0, 260.0, &[sprite], 4.0));
+
+        // When quick menu mounts directly above sprite, hovering menu stays interactive
+        let menu = OverlayHitRect {
+            x: 92.0,
+            y: 162.0,
+            width: 136.0,
+            height: 42.0,
+        };
+        assert!(point_in_hit_rects(150.0, 180.0, &[sprite, menu], 4.0));
+        // Space still above the menu remains click-through
+        assert!(!point_in_hit_rects(150.0, 80.0, &[sprite, menu], 4.0));
+    }
+}
+

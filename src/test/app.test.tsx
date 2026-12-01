@@ -210,6 +210,57 @@ describe("OverlayApp floating quick menu", () => {
 
     openHubSpy.mockRestore();
   });
+
+  it("registers only mounted interactive DOM rects for click-through hit-testing", async () => {
+    const statusSpy = vi.spyOn(api, "getInstanceStatus").mockResolvedValue({
+      instanceId: "primary",
+      state: "idle",
+      bubbleText: null,
+      playChime: false,
+      chimeKind: null,
+      activeApp: null,
+      dndActive: false,
+      codingStreakSecs: 0,
+    });
+    const hitSpy = vi.spyOn(api, "setOverlayHitRects").mockResolvedValue(undefined);
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        const testId = this.getAttribute("data-testid");
+        if (testId === "pet-sprite-hitbox") {
+          return { x: 96, y: 204, width: 128, height: 128, top: 204, left: 96, right: 224, bottom: 332, toJSON: () => ({}) } as DOMRect;
+        }
+        if (testId === "pet-quick-menu") {
+          return { x: 92, y: 162, width: 136, height: 42, top: 162, left: 92, right: 228, bottom: 204, toJSON: () => ({}) } as DOMRect;
+        }
+        return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) } as DOMRect;
+      });
+
+    render(<OverlayApp />);
+    const hoverZone = await screen.findByTestId("pet-hover-zone");
+
+    // Idle state (no bubble, no menu, no chat): ONLY the sprite rect is interactive; empty space above is click-through
+    await waitFor(() => {
+      const lastCall = hitSpy.mock.calls.at(-1);
+      expect(lastCall?.[0]).toBe("primary");
+      expect(lastCall?.[1]).toEqual([{ x: 96, y: 204, width: 128, height: 128 }]);
+    });
+
+    // Hovering mounts quick menu -> hit rects expand to include menu right above sprite
+    fireEvent.mouseEnter(hoverZone);
+    await screen.findByTestId("pet-quick-menu");
+    await waitFor(() => {
+      const lastCall = hitSpy.mock.calls.at(-1);
+      expect(lastCall?.[1]).toEqual([
+        { x: 96, y: 204, width: 128, height: 128 },
+        { x: 92, y: 162, width: 136, height: 42 },
+      ]);
+    });
+
+    rectSpy.mockRestore();
+    hitSpy.mockRestore();
+    statusSpy.mockRestore();
+  });
 });
 
 describe("HubApp in-app updater", () => {

@@ -9,6 +9,7 @@ import type {
   HookPresets,
   IntegrationActionResult,
   IntegrationStatus,
+  OverlayHitRect,
   PetManifest,
   PetRuntimeStatus,
   PetState,
@@ -566,16 +567,29 @@ export const api = {
     return invoke("open_hub_window");
   },
 
+  async setOverlayHitRects(
+    instanceId: string,
+    rects: OverlayHitRect[],
+    forceInteractive = false,
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("set_overlay_hit_rects", {
+      instanceId,
+      rects,
+      forceInteractive,
+    });
+  },
+
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.4.3";
+    if (!isTauriRuntime()) return "0.4.4";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        currentVersion: "0.4.3",
-        latestVersion: "0.4.3",
+        currentVersion: "0.4.4",
+        latestVersion: "0.4.4",
         updateAvailable: false,
         releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
         releaseNotes: "",
@@ -614,6 +628,11 @@ export const api = {
   async onSummonQuickChat(cb: () => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen("summon-quick-chat", () => cb());
+  },
+
+  async onOverlayPointerLeft(cb: (instanceId: string) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<string>("overlay-pointer-left", (e) => cb(e.payload));
   },
 
   async onUpdateAvailable(cb: (info: UpdateInfo) => void): Promise<UnlistenFn> {
