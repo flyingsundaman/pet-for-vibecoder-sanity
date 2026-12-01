@@ -1,6 +1,6 @@
 [package]
 name = "pet-for-vibecoder-sanity"
-version = "0.4.2"
+version = "0.4.3"
 description = "Lightweight desktop pet companion for vibecoder sanity"
 authors = ["flyingsundaman"]
 license = "MIT"

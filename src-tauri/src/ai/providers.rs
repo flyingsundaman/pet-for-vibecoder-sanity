@@ -91,13 +91,26 @@ pub fn build_provider_request(
                     })
                 })
                 .collect();
+            let model_lower = cfg.model.trim().to_lowercase();
+            let gen_config = if model_lower.starts_with("gemini-3")
+                || model_lower.starts_with("gemini-4")
+            {
+                json!({
+                    "maxOutputTokens": 512,
+                    "thinkingConfig": { "thinkingLevel": "LOW" }
+                })
+            } else {
+                json!({
+                    "maxOutputTokens": 512
+                })
+            };
             Ok(ProviderRequest {
                 url,
                 headers: vec![("x-goog-api-key".into(), key.to_string())],
                 body: json!({
                     "systemInstruction": { "parts": [{ "text": system_prompt }] },
                     "contents": contents,
-                    "generationConfig": { "maxOutputTokens": 180 }
+                    "generationConfig": gen_config
                 }),
             })
         }
@@ -151,8 +164,17 @@ pub fn parse_provider_response(provider: AiProvider, body: &Value) -> Result<Str
             .and_then(|v| v.as_str()),
         AiProvider::Anthropic => body.pointer("/content/0/text").and_then(|v| v.as_str()),
         AiProvider::Gemini => body
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str()),
+            .pointer("/candidates/0/content/parts")
+            .and_then(|v| v.as_array())
+            .and_then(|parts| {
+                // Gemini 2.5/3/4 thinking models may emit `"thought": true` parts before the actual reply
+                parts
+                    .iter()
+                    .find(|p| p.get("thought") != Some(&Value::Bool(true)) && p.get("text").and_then(|t| t.as_str()).is_some())
+                    .or_else(|| parts.iter().rev().find(|p| p.get("text").and_then(|t| t.as_str()).is_some()))
+                    .and_then(|p| p.get("text"))
+                    .and_then(|t| t.as_str())
+            }),
         AiProvider::Ollama => body.pointer("/message/content").and_then(|v| v.as_str()),
     };
 
@@ -166,6 +188,32 @@ pub fn parse_provider_response(provider: AiProvider, body: &Value) -> Result<Str
         })
 }
 
+fn build_http_client(force_ipv4_direct: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(45));
+    if force_ipv4_direct {
+        builder = builder
+            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            .http1_only()
+            .no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+async fn send_once(
+    client: &reqwest::Client,
+    req_spec: &ProviderRequest,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut req = client.post(&req_spec.url).json(&req_spec.body);
+    for (k, v) in &req_spec.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req.send().await
+}
+
 pub async fn send_completion(
     cfg: &AiConfig,
     api_key: Option<&str>,
@@ -173,20 +221,40 @@ pub async fn send_completion(
     messages: &[ChatMessage],
 ) -> Result<String, String> {
     let req_spec = build_provider_request(cfg, api_key, system_prompt, messages)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let primary_client = build_http_client(false)?;
 
-    let mut req = client.post(&req_spec.url).json(&req_spec.body);
-    for (k, v) in req_spec.headers {
-        req = req.header(k, v);
-    }
+    let started = std::time::Instant::now();
+    let resp = match send_once(&primary_client, &req_spec).await {
+        Ok(r) => r,
+        Err(first_err) => {
+            // On Windows behind broken IPv6, WARP, or stale system proxy, immediately retry over direct IPv4 + HTTP/1.1
+            let should_retry_ipv4 = first_err.is_connect()
+                || (first_err.is_timeout() && started.elapsed() < Duration::from_secs(15));
+            if should_retry_ipv4 {
+                let ipv4_client = build_http_client(true)?;
+                match send_once(&ipv4_client, &req_spec).await {
+                    Ok(r) => r,
+                    Err(second_err) => {
+                        return Err(format!(
+                            "Network request failed (default & IPv4 fallback): {}",
+                            format_network_error(second_err)
+                        ));
+                    }
+                }
+            } else if first_err.is_timeout() {
+                return Err(
+                    "Timed out waiting for AI model response (45s). The model may be overloaded — try again or use a faster model."
+                        .to_string(),
+                );
+            } else {
+                return Err(format!(
+                    "Network request failed: {}",
+                    format_network_error(first_err)
+                ));
+            }
+        }
+    };
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Network request failed: {}", format_network_error(e)))?;
     let status = resp.status();
     let json_val: Value = resp
         .json()

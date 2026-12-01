@@ -219,16 +219,37 @@ mod tests {
         let gemini_cfg = AiConfig {
             provider: AiProvider::Gemini,
             base_url: "https://generativelanguage.googleapis.com".into(),
-            model: "gemini-2.0-flash".into(),
+            model: "gemini-3.8-flash".into(),
             ..AiConfig::default()
         };
         let req = providers::build_provider_request(&gemini_cfg, Some("gem-key"), "sys", &msgs).unwrap();
-        assert!(req.url.contains("gemini-2.0-flash:generateContent"));
+        assert!(req.url.contains("gemini-3.8-flash:generateContent"));
         assert!(!req.url.contains("gem-key"), "Gemini API key must never appear in URL");
         assert!(req
             .headers
             .iter()
             .any(|(k, v)| k == "x-goog-api-key" && v == "gem-key"));
+        assert_eq!(
+            req.body
+                .pointer("/generationConfig/thinkingConfig/thinkingLevel")
+                .and_then(|v| v.as_str()),
+            Some("LOW")
+        );
+
+        let thinking_response = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "Internal reasoning..." },
+                        { "text": "Connected!" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            providers::parse_provider_response(AiProvider::Gemini, &thinking_response).unwrap(),
+            "Connected!"
+        );
 
         let bad_url_cfg = AiConfig {
             base_url: "file:///etc/passwd".into(),
