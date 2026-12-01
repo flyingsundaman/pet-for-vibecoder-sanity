@@ -28,16 +28,16 @@ const PROVIDER_PRESETS: Record<
   },
   anthropic: {
     label: "Anthropic Claude",
-    desc: "Direct Anthropic Messages API",
+    desc: "Direct Anthropic Messages API (Claude Haiku 5.5)",
     baseUrl: "https://api.anthropic.com",
-    model: "claude-3-5-haiku-latest",
+    model: "claude-haiku-5-5",
     needsKey: true,
   },
   gemini: {
     label: "Google Gemini",
-    desc: "Fast & affordable Gemini Flash models",
+    desc: "Fast Gemini Flash-Lite (Free Tier) & Gemini 3/4 models",
     baseUrl: "https://generativelanguage.googleapis.com",
-    model: "gemini-2.0-flash",
+    model: "gemini-3.5-flash-lite",
     needsKey: true,
   },
 };

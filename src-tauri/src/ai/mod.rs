@@ -210,20 +210,32 @@ mod tests {
         let anthropic_cfg = AiConfig {
             provider: AiProvider::Anthropic,
             base_url: "https://api.anthropic.com".into(),
-            model: "claude-3-5-haiku-latest".into(),
+            model: "claude-haiku-5-5".into(),
             ..AiConfig::default()
         };
         let req = providers::build_provider_request(&anthropic_cfg, Some("sk-ant"), "sys", &msgs).unwrap();
         assert_eq!(req.url, "https://api.anthropic.com/v1/messages");
 
+        let claude_thinking_response = serde_json::json!({
+            "content": [
+                { "type": "thinking", "thinking": "Internal thought..." },
+                { "type": "text", "text": "Connected!" }
+            ]
+        });
+        assert_eq!(
+            providers::parse_provider_response(AiProvider::Anthropic, &claude_thinking_response)
+                .unwrap(),
+            "Connected!"
+        );
+
         let gemini_cfg = AiConfig {
             provider: AiProvider::Gemini,
             base_url: "https://generativelanguage.googleapis.com".into(),
-            model: "gemini-3.8-flash".into(),
+            model: "gemini-3.5-flash-lite".into(),
             ..AiConfig::default()
         };
         let req = providers::build_provider_request(&gemini_cfg, Some("gem-key"), "sys", &msgs).unwrap();
-        assert!(req.url.contains("gemini-3.8-flash:generateContent"));
+        assert!(req.url.contains("gemini-3.5-flash-lite:generateContent"));
         assert!(!req.url.contains("gem-key"), "Gemini API key must never appear in URL");
         assert!(req
             .headers

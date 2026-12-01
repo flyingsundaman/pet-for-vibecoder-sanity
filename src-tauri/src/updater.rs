@@ -182,12 +182,24 @@ fn sanitize_asset_filename(name: &str) -> String {
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(format!("VibePet/{CURRENT_VERSION}"))
+fn build_http_client_with(timeout_secs: u64, force_ipv4_direct: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent(format!("VibePet/{CURRENT_VERSION}"));
+    if force_ipv4_direct {
+        builder = builder
+            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            .http1_only()
+            .no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("Failed creating HTTP client: {e}"))
+}
+
+fn build_http_client() -> Result<reqwest::Client, String> {
+    build_http_client_with(20, false)
 }
 
 /// Primary release check using `github.com` web endpoints (no 60/hr shared-IP `api.github.com` limit).
@@ -310,12 +322,18 @@ async fn check_latest_via_api(client: &reqwest::Client) -> Result<UpdateInfo, St
 
 pub async fn check_latest_release() -> Result<UpdateInfo, String> {
     let client = build_http_client()?;
-    match check_latest_via_web(&client).await {
-        Ok(info) => Ok(info),
-        Err(web_err) => check_latest_via_api(&client)
-            .await
-            .map_err(|api_err| format!("{web_err} (API fallback: {api_err})")),
+    if let Ok(info) = check_latest_via_web(&client).await {
+        return Ok(info);
     }
+    // Retry over direct IPv4 + HTTP/1.1 if default IPv6/system-proxy route fails
+    if let Ok(ipv4_client) = build_http_client_with(20, true) {
+        if let Ok(info) = check_latest_via_web(&ipv4_client).await {
+            return Ok(info);
+        }
+    }
+    check_latest_via_api(&client)
+        .await
+        .map_err(|api_err| format!("Unable to reach GitHub Releases (API fallback: {api_err})"))
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, percent: Option<u8>, message: impl Into<String>) {
@@ -379,17 +397,19 @@ async fn download_and_verify_installer(
         format!("Downloading {}...", filename),
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .user_agent(format!("VibePet/{CURRENT_VERSION}"))
-        .build()
-        .map_err(|e| format!("Failed creating download client: {e}"))?;
-
-    let mut resp = client
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Installer download failed: {e}"))?;
+    let client = build_http_client_with(180, false)?;
+    let mut resp = match client.get(download_url).send().await {
+        Ok(r) => r,
+        Err(first_err) if first_err.is_connect() || first_err.is_timeout() => {
+            let ipv4_client = build_http_client_with(180, true)?;
+            ipv4_client
+                .get(download_url)
+                .send()
+                .await
+                .map_err(|e| format!("Installer download failed (IPv4 fallback): {e}"))?
+        }
+        Err(e) => return Err(format!("Installer download failed: {e}")),
+    };
 
     if !resp.status().is_success() {
         return Err(format!("Installer download returned HTTP {}", resp.status()));

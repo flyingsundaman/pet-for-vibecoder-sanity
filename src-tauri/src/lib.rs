@@ -287,6 +287,35 @@ fn save_app_config(
     }
 
     sync_pet_windows(&app, &new_config);
+
+    // Immediately sync runtime DND state so toggling DND from pet menu/Hub/SanityTab sleeps or wakes all pets right away
+    let is_fs = state.os_adapter.is_foreground_fullscreen();
+    if let Ok(mut rt) = state.runtime.lock() {
+        let dnd = rt.sanity.is_dnd_active(&new_config.sanity, is_fs);
+        let prev_dnd = rt.status.dnd_active;
+        let slots = effective_slots(&new_config);
+        for slot in &slots {
+            let entry = rt
+                .instance_statuses
+                .entry(slot.instance_id.clone())
+                .or_insert_with(|| default_status_for(&slot.instance_id));
+            entry.dnd_active = dnd;
+            if dnd {
+                entry.state = PetState::Sleep;
+                entry.bubble_text = None;
+            } else if prev_dnd && entry.state == PetState::Sleep {
+                entry.state = PetState::Idle;
+            }
+            let snapshot = entry.clone();
+            if slot.instance_id == "primary" {
+                rt.status = snapshot.clone();
+            }
+            if dnd != prev_dnd {
+                emit_status(&app, &snapshot);
+            }
+        }
+    }
+
     let _ = app.emit("config-updated", &new_config);
     Ok(new_config)
 }

@@ -101,7 +101,7 @@ export function HooksTab({ config, onSave }: HooksTabProps) {
         authToken: tokenInput.trim() ? tokenInput.trim() : null,
       },
     });
-    setActionMsg("Saved webhook token. Re-click Connect on hooked tools to update their scripts.");
+    setActionMsg("Saved webhook token and automatically updated installed helper scripts.");
   };
 
   const handleAddCustomAgent = async (e: React.FormEvent) => {

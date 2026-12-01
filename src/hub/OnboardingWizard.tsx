@@ -26,6 +26,16 @@ export function OnboardingWizard({
     api.detectIntegrations().then(setIntegrations);
   }, []);
 
+  // Keep any auto-added rules from Step 3 1-click Connect synced without losing user Step 2 toggles
+  useEffect(() => {
+    setDraft((prev) => {
+      const existingIds = new Set(prev.rules.map((r) => r.id));
+      const added = config.rules.filter((r) => !existingIds.has(r.id));
+      if (added.length === 0) return prev;
+      return { ...prev, rules: [...added, ...prev.rules] };
+    });
+  }, [config.rules]);
+
   const activePet =
     pets.find((p) => p.id === draft.activePetId) ?? pets[0];
 
@@ -73,7 +83,12 @@ export function OnboardingWizard({
   const handleComplete = async () => {
     setSaving(true);
     try {
-      await onFinish({ ...draft, onboardingCompleted: true });
+      const existingIds = new Set(draft.rules.map((r) => r.id));
+      const mergedRules = [
+        ...config.rules.filter((r) => !existingIds.has(r.id)),
+        ...draft.rules,
+      ];
+      await onFinish({ ...draft, rules: mergedRules, onboardingCompleted: true });
     } finally {
       setSaving(false);
     }

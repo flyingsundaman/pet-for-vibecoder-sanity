@@ -52,7 +52,7 @@ $AssetName = "VibePet_${Version}_x64-setup.exe"
 $DownloadUrl = "https://github.com/$Repo/releases/download/$Tag/$AssetName"
 $TempFile = Join-Path $env:TEMP $AssetName
 
-# Fetch official SHA-256 digest from rate-limit-free expanded_assets fragment
+# Fetch official SHA-256 digest from rate-limit-free expanded_assets fragment (with API fallback)
 $ExpectedSha = $null
 try {
     $ExpandedHtml = (Invoke-WebRequest -Uri "https://github.com/$Repo/releases/expanded_assets/$Tag" -UseBasicParsing -Headers @{ "User-Agent" = "VibePet-Installer" }).Content
@@ -64,17 +64,34 @@ try {
     $ExpectedSha = $null
 }
 
+if (-not $ExpectedSha) {
+    try {
+        $ApiRel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/$Tag" -Headers @{
+            "Accept"     = "application/vnd.github+json"
+            "User-Agent" = "VibePet-Installer"
+        }
+        $MatchAsset = $ApiRel.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+        if ($MatchAsset -and $MatchAsset.digest -match "^sha256:([0-9a-fA-F]{64})$") {
+            $ExpectedSha = $Matches[1].ToLowerInvariant()
+        }
+    } catch {
+        $ExpectedSha = $null
+    }
+}
+
+if (-not $ExpectedSha) {
+    throw "Refusing unverified install: could not retrieve official SHA-256 checksum for $AssetName. Download manually from https://github.com/$Repo/releases/tag/$Tag"
+}
+
 Write-Host "  Downloading $AssetName ($Tag)..." -ForegroundColor Cyan
 try {
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempFile -UseBasicParsing -Headers @{ "User-Agent" = "VibePet-Installer" }
 
-    if ($ExpectedSha) {
-        $ActualSha = (Get-FileHash -Path $TempFile -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ActualSha -ne $ExpectedSha) {
-            throw "SHA-256 checksum mismatch! Expected $ExpectedSha, got $ActualSha. Installation aborted."
-        }
-        Write-Host "  Verified SHA-256 checksum." -ForegroundColor DarkGreen
+    $ActualSha = (Get-FileHash -Path $TempFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualSha -ne $ExpectedSha) {
+        throw "SHA-256 checksum mismatch! Expected $ExpectedSha, got $ActualSha. Installation aborted."
     }
+    Write-Host "  Verified SHA-256 checksum." -ForegroundColor DarkGreen
 
     Write-Host "  Installing VibePet..." -ForegroundColor Cyan
     Get-Process -Name "VibePet" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

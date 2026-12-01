@@ -44,7 +44,7 @@ export function HubApp() {
   const [tab, setTab] = useState<HubTab>("hooks");
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [pets, setPets] = useState<PetSummary[]>([]);
-  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [appVersion, setAppVersion] = useState("0.4.5");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -122,7 +122,13 @@ export function HubApp() {
       setAppVersion(ver);
     });
 
-    api.onStatusChanged(setStatus).then((fn) => (unlistenStatus = fn));
+    api
+      .onStatusChanged((next) => {
+        if ((next.instanceId ?? "primary") === "primary") {
+          setStatus(next);
+        }
+      })
+      .then((fn) => (unlistenStatus = fn));
     api.onConfigUpdated(setConfig).then((fn) => (unlistenCfg = fn));
     api.onPetsUpdated(() => refreshPets()).then((fn) => (unlistenPets = fn));
     api

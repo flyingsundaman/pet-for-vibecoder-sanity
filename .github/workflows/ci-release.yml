@@ -34,14 +34,17 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile || pnpm install
 
-      - name: Run frontend tests & build
+      - name: Run frontend audit, tests & build
         run: |
+          pnpm audit --audit-level=high
           pnpm test
           pnpm build
 
-      - name: Run Rust tests
+      - name: Run Rust clippy & tests
         working-directory: src-tauri
-        run: cargo test
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
   build-windows:
     name: Build Windows Installer (NSIS & MSI)
@@ -67,9 +70,11 @@ jobs:
           pnpm install --frozen-lockfile || pnpm install
           pnpm build
 
-      - name: Run Rust Windows check & unit tests
+      - name: Run Rust Windows clippy & unit tests
         working-directory: src-tauri
-        run: cargo test
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
       - name: Build Tauri Windows installers
         uses: tauri-apps/tauri-action@v1

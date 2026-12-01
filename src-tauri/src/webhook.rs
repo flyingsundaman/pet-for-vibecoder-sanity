@@ -202,7 +202,11 @@ pub fn generate_hook_presets(port: u16, token: Option<&str>) -> HookPresets {
         }
     });
 
-    let token_ps = match token.filter(|t| !t.trim().is_empty()) {
+    let clean_token = token
+        .map(sanitize_single_line_token)
+        .filter(|t| !t.is_empty());
+
+    let token_ps = match clean_token.as_deref() {
         Some(t) => format!(" -Headers @{{ 'X-Pet-Token' = '{t}' }}"),
         None => String::new(),
     };
@@ -211,8 +215,8 @@ pub fn generate_hook_presets(port: u16, token: Option<&str>) -> HookPresets {
         "function pet-notify($event='done', $msg='Task finished') {{\n  Invoke-RestMethod -Method Post -Uri '{endpoint_url}' -ContentType 'application/json'{token_ps} -Body (@{{ source='cli'; event=$event; message=$msg }} | ConvertTo-Json) | Out-Null\n}}\n# Usage: npm test; if ($LASTEXITCODE -eq 0) {{ pet-notify done 'Tests passed!' }} else {{ pet-notify error 'Tests failed!' }}"
     );
 
-    let token_sh = match token.filter(|t| !t.trim().is_empty()) {
-        Some(t) => format!(" -H \"X-Pet-Token: {t}\""),
+    let token_sh = match clean_token.as_deref() {
+        Some(t) => format!(" -H 'X-Pet-Token: {t}'"),
         None => String::new(),
     };
     let bash_snippet = format!(
@@ -379,5 +383,20 @@ mod tests {
         assert!(updated["hooks"]["Stop"].is_array());
         assert!(updated["hooks"]["UserPromptSubmit"].is_array());
         assert!(updated["hooks"]["Notification"].is_array());
+    }
+
+    #[test]
+    fn sanitizes_token_in_all_hook_presets() {
+        let presets = generate_hook_presets(47890, Some("tok'\"`$(\nwhoami)"));
+        for snippet in [
+            &presets.claude_settings_json,
+            &presets.powershell_snippet,
+            &presets.bash_snippet,
+        ] {
+            assert!(snippet.contains("tok(whoami)"));
+            assert!(!snippet.contains("tok'"));
+            assert!(!snippet.contains("$("));
+            assert!(!snippet.contains('`'));
+        }
     }
 }

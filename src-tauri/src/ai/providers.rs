@@ -65,7 +65,7 @@ pub fn build_provider_request(
                     "model": cfg.model,
                     "system": system_prompt,
                     "messages": api_msgs,
-                    "max_tokens": 180
+                    "max_tokens": 512
                 }),
             })
         }
@@ -162,7 +162,25 @@ pub fn parse_provider_response(provider: AiProvider, body: &Value) -> Result<Str
         AiProvider::OpenaiCompatible => body
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str()),
-        AiProvider::Anthropic => body.pointer("/content/0/text").and_then(|v| v.as_str()),
+        AiProvider::Anthropic => body
+            .pointer("/content")
+            .and_then(|v| v.as_array())
+            .and_then(|blocks| {
+                // Claude 4/5 models may emit `thinking` content blocks before the `text` block
+                blocks
+                    .iter()
+                    .find(|b| {
+                        b.get("type").and_then(|t| t.as_str()) == Some("text")
+                            && b.get("text").and_then(|t| t.as_str()).is_some()
+                    })
+                    .or_else(|| {
+                        blocks
+                            .iter()
+                            .find(|b| b.get("text").and_then(|t| t.as_str()).is_some())
+                    })
+                    .and_then(|b| b.get("text"))
+                    .and_then(|t| t.as_str())
+            }),
         AiProvider::Gemini => body
             .pointer("/candidates/0/content/parts")
             .and_then(|v| v.as_array())

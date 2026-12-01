@@ -7,6 +7,7 @@ import {
 } from "../lib/petPhysics";
 import { computeSpriteSlice, formatStreakDuration } from "../lib/spriteMath";
 import { api } from "../lib/tauriApi";
+import { AiTab } from "../hub/AiTab";
 import { BindingsTab } from "../hub/BindingsTab";
 import { HooksTab } from "../hub/HooksTab";
 import { HubApp } from "../hub/HubApp";
@@ -358,4 +359,21 @@ describe("petPhysics gravity & autonomous roaming", () => {
   });
 });
 
+describe("AiTab active model presets", () => {
+  it("populates active non-deprecated Gemini and Anthropic model IDs when selected", async () => {
+    const hasKeySpy = vi.spyOn(api, "hasAiApiKey").mockResolvedValue(false);
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<AiTab config={MOCK_CONFIG} onSave={onSave} />);
+    await waitFor(() => expect(hasKeySpy).toHaveBeenCalledWith("ollama"));
 
+    fireEvent.click(screen.getByRole("button", { name: /Google Gemini/i }));
+    expect(await screen.findByDisplayValue("gemini-3.5-flash-lite")).toBeInTheDocument();
+    await waitFor(() => expect(hasKeySpy).toHaveBeenCalledWith("gemini"));
+
+    fireEvent.click(screen.getByRole("button", { name: /Anthropic Claude/i }));
+    expect(await screen.findByDisplayValue("claude-haiku-5-5")).toBeInTheDocument();
+    await waitFor(() => expect(hasKeySpy).toHaveBeenCalledWith("anthropic"));
+
+    hasKeySpy.mockRestore();
+  });
+});

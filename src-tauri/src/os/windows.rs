@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 static EVENT_TX: OnceLock<UnboundedSender<ActiveWindowInfo>> = OnceLock::new();
 
+#[derive(Default)]
 pub struct WindowsAdapter;
 
 impl WindowsAdapter {
@@ -31,7 +32,7 @@ impl WindowsAdapter {
     }
 }
 
-fn read_window_info(hwnd: HWND) -> Option<ActiveWindowInfo> {
+fn read_window_identity(hwnd: HWND) -> Option<(String, String)> {
     if hwnd.is_null() {
         return None;
     }
@@ -53,6 +54,11 @@ fn read_window_info(hwnd: HWND) -> Option<ActiveWindowInfo> {
     }
 
     let process_name = query_process_basename(pid).unwrap_or_else(|| format!("pid-{pid}"));
+    Some((process_name, window_title))
+}
+
+fn read_window_info(hwnd: HWND) -> Option<ActiveWindowInfo> {
+    let (process_name, window_title) = read_window_identity(hwnd)?;
     let is_fullscreen = query_fullscreen_state();
 
     Some(ActiveWindowInfo {
@@ -122,11 +128,11 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return 1;
     }
     let list = &mut *(lparam as *mut Vec<RunningAppInfo>);
-    if let Some(info) = read_window_info(hwnd) {
-        if !info.window_title.trim().is_empty() && !info.process_name.is_empty() {
+    if let Some((process_name, window_title)) = read_window_identity(hwnd) {
+        if !window_title.trim().is_empty() && !process_name.is_empty() {
             list.push(RunningAppInfo {
-                process_name: info.process_name,
-                window_title: info.window_title,
+                process_name,
+                window_title,
             });
         }
     }

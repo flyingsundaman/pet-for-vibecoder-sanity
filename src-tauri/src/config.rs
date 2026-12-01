@@ -1,6 +1,9 @@
 use crate::models::AppConfig;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn default_app_data_dir() -> PathBuf {
     dirs::config_dir()
@@ -26,11 +29,15 @@ pub fn load_config(data_dir: &Path) -> AppConfig {
 pub fn save_config(data_dir: &Path, config: &AppConfig) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating config dir: {e}"))?;
     let path = config_file_path(data_dir);
-    let tmp_path = data_dir.join("config.json.tmp");
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!("config.{}.{}.tmp", std::process::id(), seq));
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed serializing config: {e}"))?;
     fs::write(&tmp_path, json).map_err(|e| format!("Failed writing temp config: {e}"))?;
-    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed finalizing config: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed finalizing config: {e}"));
+    }
     Ok(())
 }
 
