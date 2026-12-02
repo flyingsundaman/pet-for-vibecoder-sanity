@@ -39,4 +39,8 @@ impl OsPlatformAdapter for FallbackAdapter {
     fn start_window_watcher(&self, _tx: UnboundedSender<ActiveWindowInfo>) {
         // Non-Windows platforms will plug in NSWorkspace (macOS) or X11/Wayland (Linux) here.
     }
+
+    fn is_primary_mouse_button_down(&self) -> Option<bool> {
+        None
+    }
 }

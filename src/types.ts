@@ -144,6 +144,7 @@ export interface AppConfig {
   ai: AiConfig;
   sanity: SanityConfig;
   webhook: WebhookConfig;
+  petCare?: Record<string, PetCareState>;
 }
 
 export interface ActiveWindowInfo {
@@ -247,6 +248,42 @@ export interface OverlayHitRect {
   y: number;
   width: number;
   height: number;
+}
+
+export interface PetCareState {
+  hunger: number;
+  happiness: number;
+  snacksEaten: number;
+  fetchesPlayed: number;
+  lastUpdatedUnix: number;
+}
+
+export type SnackKind = "fish" | "ramen" | "donut" | "matcha";
+
+export type ToyKind = "yarn" | "star" | "bubble" | "ball";
+
+export type ToyPhase = "flying" | "settled" | "carried";
+
+export interface DesktopToyEvent {
+  active: boolean;
+  ownerInstanceId: string;
+  toyKind: ToyKind;
+  phase: ToyPhase;
+  x: number;
+  y: number;
+  floorY: number;
+  homeX: number;
+  dpr: number;
+  rotation: number;
+}
+
+export interface OverlayDragEndedEvent {
+  instanceId: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  moved: boolean;
 }
 
 

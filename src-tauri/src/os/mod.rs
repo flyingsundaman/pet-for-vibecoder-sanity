@@ -13,6 +13,9 @@ pub trait OsPlatformAdapter: Send + Sync {
     fn is_foreground_fullscreen(&self) -> bool;
     fn list_running_apps(&self) -> Vec<RunningAppInfo>;
     fn start_window_watcher(&self, tx: UnboundedSender<ActiveWindowInfo>);
+    /// Returns `Some(true)` if the physical primary mouse button is currently held down,
+    /// `Some(false)` if released, or `None` on platforms that rely on DOM pointer events.
+    fn is_primary_mouse_button_down(&self) -> Option<bool>;
 }
 
 pub fn create_platform_adapter() -> Box<dyn OsPlatformAdapter> {

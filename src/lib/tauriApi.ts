@@ -6,16 +6,21 @@ import type {
   AppConfig,
   ChatMessage,
   ChatResponse,
+  DesktopToyEvent,
   HookPresets,
   IntegrationActionResult,
   IntegrationStatus,
+  OverlayDragEndedEvent,
   OverlayHitRect,
+  PetCareState,
   PetManifest,
   PetRuntimeStatus,
   PetState,
   PetSummary,
   RunningAppInfo,
+  SnackKind,
   StateAnimation,
+  ToyKind,
   UpdateInfo,
   UpdateProgressEvent,
   WebhookEventPayload,
@@ -27,6 +32,19 @@ export const BUILTIN_PET_IDS = new Set([
   "mizu-duck",
   "pixel-shiba",
 ]);
+
+export function toyKindForPet(petId: string): ToyKind {
+  switch (petId) {
+    case "spike-hedgehog":
+      return "star";
+    case "mizu-duck":
+      return "bubble";
+    case "pixel-shiba":
+      return "ball";
+    default:
+      return "yarn";
+  }
+}
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -580,16 +598,100 @@ export const api = {
     });
   },
 
+  async beginOverlayDrag(instanceId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("begin_overlay_drag", { instanceId });
+  },
+
+  async endOverlayDrag(instanceId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("end_overlay_drag", { instanceId });
+  },
+
+  async feedPet(instanceId: string, snack: SnackKind): Promise<PetCareState> {
+    if (!isTauriRuntime()) {
+      const gains: Record<SnackKind, [number, number]> = {
+        fish: [28, 8],
+        ramen: [35, 12],
+        donut: [18, 18],
+        matcha: [15, 15],
+      };
+      const [h, m] = gains[snack];
+      return {
+        hunger: Math.min(100, 72 + h),
+        happiness: Math.min(100, 82 + m),
+        snacksEaten: 1,
+        fetchesPlayed: 0,
+        lastUpdatedUnix: Math.floor(Date.now() / 1000),
+      };
+    }
+    return invoke<PetCareState>("feed_pet", { instanceId, snack });
+  },
+
+  async patPet(instanceId: string): Promise<PetCareState> {
+    if (!isTauriRuntime()) {
+      return {
+        hunger: 85,
+        happiness: 93,
+        snacksEaten: 0,
+        fetchesPlayed: 0,
+        lastUpdatedUnix: Math.floor(Date.now() / 1000),
+      };
+    }
+    return invoke<PetCareState>("pat_pet", { instanceId });
+  },
+
+  async getDesktopToyState(): Promise<DesktopToyEvent | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<DesktopToyEvent | null>("get_desktop_toy_state");
+  },
+
+  async throwDesktopToy(instanceId: string, toyKind: ToyKind): Promise<DesktopToyEvent> {
+    if (!isTauriRuntime()) {
+      return {
+        active: true,
+        ownerInstanceId: instanceId,
+        toyKind,
+        phase: "flying",
+        x: 520,
+        y: 680,
+        floorY: 700,
+        homeX: 200,
+        dpr: 1,
+        rotation: 45,
+      };
+    }
+    return invoke<DesktopToyEvent>("throw_desktop_toy", { instanceId, toyKind });
+  },
+
+  async catchDesktopToy(instanceId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("catch_desktop_toy", { instanceId });
+  },
+
+  async completeToyFetch(instanceId: string): Promise<PetCareState> {
+    if (!isTauriRuntime()) {
+      return {
+        hunger: 81,
+        happiness: 100,
+        snacksEaten: 0,
+        fetchesPlayed: 1,
+        lastUpdatedUnix: Math.floor(Date.now() / 1000),
+      };
+    }
+    return invoke<PetCareState>("complete_toy_fetch", { instanceId });
+  },
+
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.4.5";
+    if (!isTauriRuntime()) return "0.5.0";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        currentVersion: "0.4.5",
-        latestVersion: "0.4.5",
+        currentVersion: "0.5.0",
+        latestVersion: "0.5.0",
         updateAvailable: false,
         releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
         releaseNotes: "",
@@ -633,6 +735,16 @@ export const api = {
   async onOverlayPointerLeft(cb: (instanceId: string) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<string>("overlay-pointer-left", (e) => cb(e.payload));
+  },
+
+  async onOverlayDragEnded(cb: (ev: OverlayDragEndedEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<OverlayDragEndedEvent>("overlay-drag-ended", (e) => cb(e.payload));
+  },
+
+  async onToyState(cb: (ev: DesktopToyEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<DesktopToyEvent>("toy-state", (e) => cb(e.payload));
   },
 
   async onUpdateAvailable(cb: (info: UpdateInfo) => void): Promise<UnlistenFn> {

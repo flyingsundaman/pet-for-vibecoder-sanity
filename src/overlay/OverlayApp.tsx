@@ -5,31 +5,50 @@ import {
   PhysicalPosition,
 } from "@tauri-apps/api/window";
 import {
+  Gamepad2,
+  Heart,
   MessageSquare,
   Moon,
   Send,
   Settings,
   Sparkles,
+  Utensils,
   X,
 } from "lucide-react";
 import {
   createInitialPhysicsBody,
   stepPetPhysics,
+  type ChaseTarget,
   type DesktopBounds,
   type PetPhysicsBody,
 } from "../lib/petPhysics";
 import { playGentleChime } from "../lib/sound";
-import { api, isTauriRuntime } from "../lib/tauriApi";
+import { api, isTauriRuntime, toyKindForPet } from "../lib/tauriApi";
 import type {
   ActivePetSlot,
   AppConfig,
   ChatMessage,
+  DesktopToyEvent,
   OverlayHitRect,
+  PetCareState,
   PetRuntimeStatus,
   PetState,
   PetSummary,
+  SnackKind,
 } from "../types";
 import { SpriteCanvas } from "./SpriteCanvas";
+
+const SNACK_MENU: {
+  id: SnackKind;
+  emoji: string;
+  label: string;
+  bonus: string;
+}[] = [
+  { id: "fish", emoji: "🐟", label: "Tuna", bonus: "+28 Full" },
+  { id: "ramen", emoji: "🍜", label: "Ramen", bonus: "+35 Full" },
+  { id: "donut", emoji: "🍩", label: "Donut", bonus: "+18 Mood" },
+  { id: "matcha", emoji: "🍵", label: "Matcha", bonus: "+15 Both" },
+];
 
 function parseInstanceIdFromHash(): string {
   const hash = window.location.hash || "";
@@ -58,15 +77,30 @@ export function OverlayApp() {
   const [chatOpen, setChatOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPinned, setMenuPinned] = useState(false);
+  const [feedTrayOpen, setFeedTrayOpen] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [isWalking, setIsWalking] = useState(false);
+  const [isChasing, setIsChasing] = useState(false);
   const [facingLeft, setFacingLeft] = useState(false);
   const [input, setInput] = useState("");
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
 
+  // Cozy play/feed visual FX
+  const [careOverride, setCareOverride] = useState<PetCareState | null>(null);
+  const [droppingSnack, setDroppingSnack] = useState<{
+    id: number;
+    emoji: string;
+  } | null>(null);
+  const [floatingBurst, setFloatingBurst] = useState<{
+    id: number;
+    text: string;
+  } | null>(null);
+
   const dismissTimer = useRef<number | null>(null);
   const menuCloseTimer = useRef<number | null>(null);
+  const fxTimer = useRef<number | null>(null);
+  const snackTimer = useRef<number | null>(null);
   const menuPinnedRef = useRef(false);
 
   // Interactive DOM refs measured for pixel-accurate click-through hit-testing
@@ -76,12 +110,13 @@ export function OverlayApp() {
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const quickChatRef = useRef<HTMLDivElement | null>(null);
 
-  // Physics loop refs (kept out of React render cycle for 0-jank 30Hz motion)
+  // Physics, drag, and fetch choreography refs (kept out of React render cycle for 0-jank motion)
   const draggingRef = useRef(false);
-  const dragMovedAtRef = useRef(0);
-  const lastProgrammaticPosRef = useRef<{ x: number; y: number } | null>(null);
   const bodyRef = useRef<PetPhysicsBody | null>(null);
   const boundsRef = useRef<DesktopBounds | null>(null);
+  const toyRef = useRef<DesktopToyEvent | null>(null);
+  const fetchStageRef = useRef<"idle" | "chasing" | "returning">("idle");
+  const fetchReturnStartedAtRef = useRef(0);
   const physicsCfgRef = useRef({
     gravityEnabled: true,
     roamingEnabled: true,
@@ -91,6 +126,14 @@ export function OverlayApp() {
   useEffect(() => {
     menuPinnedRef.current = menuPinned;
   }, [menuPinned]);
+
+  const showFloatingBurst = useCallback((text: string) => {
+    setFloatingBurst({ id: Date.now(), text });
+    if (fxTimer.current) window.clearTimeout(fxTimer.current);
+    fxTimer.current = window.setTimeout(() => {
+      setFloatingBurst(null);
+    }, 1350);
+  }, []);
 
   const syncHitRects = useCallback(
     (forceInteractive?: boolean) => {
@@ -141,6 +184,7 @@ export function OverlayApp() {
     menuCloseTimer.current = window.setTimeout(() => {
       if (!menuPinnedRef.current) {
         setMenuOpen(false);
+        setFeedTrayOpen(false);
       }
     }, 450);
   };
@@ -150,6 +194,7 @@ export function OverlayApp() {
     menuPinnedRef.current = false;
     setMenuPinned(false);
     setMenuOpen(false);
+    setFeedTrayOpen(false);
   };
 
   // Keep live physics pause/toggle flags synced with React state
@@ -187,6 +232,7 @@ export function OverlayApp() {
     let unlistenPets: (() => void) | undefined;
     let unlistenSummon: (() => void) | undefined;
     let unlistenPointerLeft: (() => void) | undefined;
+    let unlistenToy: (() => void) | undefined;
 
     Promise.all([
       api.getConfig(),
@@ -205,60 +251,103 @@ export function OverlayApp() {
       }
     });
 
-    api.onStatusChanged((next) => {
-      if ((next.instanceId ?? "primary") !== instanceId) return;
-      setStatus(next);
-      if (next.bubbleText) {
-        setBubbleVisible(true);
-        if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
-        dismissTimer.current = window.setTimeout(() => {
-          setBubbleVisible(false);
-        }, 9000);
-      }
-      if (next.playChime) {
-        api.getConfig().then((c) => {
-          if (c.sanity.soundEnabled) {
-            playGentleChime(next.chimeKind, c.sanity.soundVolume);
-          }
-        });
-      }
-    }).then((fn) => (unlistenStatus = fn));
+    api
+      .onStatusChanged((next) => {
+        if ((next.instanceId ?? "primary") !== instanceId) return;
+        setStatus(next);
+        if (next.bubbleText) {
+          setBubbleVisible(true);
+          if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
+          dismissTimer.current = window.setTimeout(() => {
+            setBubbleVisible(false);
+          }, 9000);
+        }
+        if (next.playChime) {
+          api.getConfig().then((c) => {
+            if (c.sanity.soundEnabled) {
+              playGentleChime(next.chimeKind, c.sanity.soundVolume);
+            }
+          });
+        }
+      })
+      .then((fn) => (unlistenStatus = fn));
 
-    api.onConfigUpdated((cfg) => setConfig(cfg)).then((fn) => (unlistenCfg = fn));
-    api.onPetsUpdated(() => {
-      api.listPets().then(setPets);
-    }).then((fn) => (unlistenPets = fn));
+    api
+      .onConfigUpdated((cfg) => {
+        setConfig(cfg);
+        if (cfg.petCare?.[instanceId]) {
+          setCareOverride(cfg.petCare[instanceId]);
+        }
+      })
+      .then((fn) => (unlistenCfg = fn));
 
-    api.onSummonQuickChat(() => {
-      if (instanceId === "primary") {
-        setChatOpen(true);
-        closeMenu();
-      }
-    }).then((fn) => (unlistenSummon = fn));
+    api
+      .onPetsUpdated(() => {
+        api.listPets().then(setPets);
+      })
+      .then((fn) => (unlistenPets = fn));
 
-    api.onOverlayPointerLeft((leftInstanceId) => {
-      if (leftInstanceId === instanceId) {
-        handleHoverLeave();
-      }
-    }).then((fn) => (unlistenPointerLeft = fn));
+    api
+      .onSummonQuickChat(() => {
+        if (instanceId === "primary") {
+          setChatOpen(true);
+          closeMenu();
+        }
+      })
+      .then((fn) => (unlistenSummon = fn));
+
+    api
+      .onOverlayPointerLeft((leftInstanceId) => {
+        if (leftInstanceId === instanceId) {
+          handleHoverLeave();
+        }
+      })
+      .then((fn) => (unlistenPointerLeft = fn));
+
+    api
+      .onToyState((ev) => {
+        if (ev.ownerInstanceId !== instanceId) return;
+        if (!ev.active) {
+          toyRef.current = null;
+          fetchStageRef.current = "idle";
+          setIsChasing(false);
+          return;
+        }
+        toyRef.current = ev;
+        if (
+          (ev.phase === "flying" || ev.phase === "settled") &&
+          fetchStageRef.current === "idle"
+        ) {
+          fetchStageRef.current = "chasing";
+          setIsChasing(true);
+        } else if (ev.phase === "carried" && fetchStageRef.current !== "returning") {
+          fetchStageRef.current = "returning";
+          fetchReturnStartedAtRef.current = performance.now();
+          setIsChasing(true);
+        }
+      })
+      .then((fn) => (unlistenToy = fn));
 
     return () => {
       if (dismissTimer.current) window.clearTimeout(dismissTimer.current);
+      if (fxTimer.current) window.clearTimeout(fxTimer.current);
+      if (snackTimer.current) window.clearTimeout(snackTimer.current);
       clearMenuCloseTimer();
       unlistenStatus?.();
       unlistenCfg?.();
       unlistenPets?.();
       unlistenSummon?.();
       unlistenPointerLeft?.();
+      unlistenToy?.();
     };
   }, [instanceId]);
 
-  // Desktop Gravity & Autonomous Taskbar Roaming Loop (Tauri desktop runtime only)
+  // Desktop Gravity, Smooth Rust-Backed Drag Release, Fetch Chase & Taskbar Roaming Loop
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
     let active = true;
-    let unlistenMoved: (() => void) | undefined;
+    let unlistenDragEnd: (() => void) | undefined;
     let tickInFlight = false;
     let lastTickMs = performance.now();
     let monitorRefreshCounter = 0;
@@ -275,13 +364,16 @@ export function OverlayApp() {
           position: monitor.position,
           size: monitor.size,
         };
-        // Window has pb-2 (8px logical) beneath feet; slight offset seats feet flush on taskbar
+        // Account for transparent headroom above the sprite so lifting to top edge (y=0) never glitches!
+        const spriteRect = spriteHitboxRef.current?.getBoundingClientRect();
+        const spriteTopLogical =
+          spriteRect && spriteRect.height > 0 ? spriteRect.y : 204;
         const feetOffset = Math.round(10 * dpr);
         const horizontalMargin = Math.round(16 * dpr);
         boundsRef.current = {
           minX: wa.position.x - horizontalMargin,
           maxX: wa.position.x + wa.size.width - size.width + horizontalMargin,
-          minY: wa.position.y,
+          minY: wa.position.y - Math.round(spriteTopLogical * dpr),
           floorY: wa.position.y + wa.size.height - size.height + feetOffset,
           scaleFactor: dpr,
         };
@@ -306,40 +398,37 @@ export function OverlayApp() {
 
     init();
 
-    win
-      .onMoved(({ payload }) => {
-        const lastProg = lastProgrammaticPosRef.current;
-        const wasProgrammatic =
-          lastProg !== null &&
-          Math.abs(payload.x - lastProg.x) <= 2 &&
-          Math.abs(payload.y - lastProg.y) <= 2;
-
-        if (!wasProgrammatic) {
-          dragMovedAtRef.current = performance.now();
-          if (bodyRef.current) {
-            bodyRef.current = {
-              ...bodyRef.current,
-              x: payload.x,
-              y: payload.y,
-              vx: 0,
-              vy: 0,
-              grounded: false,
-            };
-          }
-        }
+    api
+      .onOverlayDragEnded(async (ev) => {
+        if (ev.instanceId !== instanceId || !active) return;
+        await refreshMonitorBounds();
+        if (!active) return;
+        const floorY = boundsRef.current?.floorY ?? ev.y;
+        const stayedGrounded = !ev.moved && ev.y >= floorY - 4;
+        bodyRef.current = {
+          ...(bodyRef.current ?? createInitialPhysicsBody(ev.x, ev.y, stayedGrounded)),
+          x: ev.x,
+          y: ev.y,
+          vx: ev.moved ? ev.vx : 0,
+          vy: ev.moved ? ev.vy : 0,
+          grounded: stayedGrounded,
+          mode: "rest",
+          modeTimerSecs: 2.2,
+        };
+        draggingRef.current = false;
+        syncHitRects(false);
       })
       .then((fn) => {
-        if (active) unlistenMoved = fn;
+        if (active) unlistenDragEnd = fn;
         else fn();
       });
 
     const intervalId = window.setInterval(async () => {
-      if (!active || tickInFlight) return;
+      if (!active || tickInFlight || draggingRef.current) return;
       const now = performance.now();
       const dt = Math.min((now - lastTickMs) / 1000, 0.08);
       lastTickMs = now;
 
-      // Refresh monitor bounds periodically in case user moves pet across monitors or docks taskbar
       monitorRefreshCounter += 1;
       if (monitorRefreshCounter >= 90) {
         monitorRefreshCounter = 0;
@@ -348,39 +437,33 @@ export function OverlayApp() {
 
       if (!bodyRef.current || !boundsRef.current) return;
 
-      // Release drag lock once OS drag settles
-      if (draggingRef.current) {
-        if (now - dragMovedAtRef.current > 180) {
-          try {
-            const actual = await win.outerPosition();
-            if (!active) return;
-            await refreshMonitorBounds();
-            if (bodyRef.current) {
-              bodyRef.current = {
-                ...bodyRef.current,
-                x: actual.x,
-                y: actual.y,
-                vx: 0,
-                vy: 0,
-                grounded: false,
-                mode: "rest",
-                modeTimerSecs: 2.2,
-              };
-            }
-          } catch {
-            // Ignore transient read error
-          }
-          draggingRef.current = false;
-          syncHitRects(false);
-        } else {
-          return;
-        }
+      // Determine active chase target when playing Throw & Fetch
+      let chaseTarget: ChaseTarget | null = null;
+      const stage = fetchStageRef.current;
+      const toy = toyRef.current;
+      const dpr = boundsRef.current.scaleFactor || 1;
+
+      if (stage === "chasing" && toy && toy.active) {
+        chaseTarget = {
+          targetX: toy.x - 160 * dpr,
+          speedMultiplier: 3.4,
+          stopToleranceLogical: 22,
+        };
+      } else if (stage === "returning" && toy && toy.active) {
+        chaseTarget = {
+          targetX: toy.homeX,
+          speedMultiplier: 2.5,
+          stopToleranceLogical: 20,
+        };
       }
 
       const step = stepPetPhysics(
         bodyRef.current,
         boundsRef.current,
-        physicsCfgRef.current,
+        {
+          ...physicsCfgRef.current,
+          chaseTarget,
+        },
         dt,
       );
       bodyRef.current = step.body;
@@ -390,11 +473,37 @@ export function OverlayApp() {
         prev === step.body.facingLeft ? prev : step.body.facingLeft,
       );
 
+      // Advance Fetch Choreography Transitions
+      if (stage === "chasing" && toy && toy.active) {
+        const petCenterX = step.body.x + 160 * dpr;
+        const horizontalClose =
+          step.arrivedAtChaseTarget || Math.abs(petCenterX - toy.x) <= 44 * dpr;
+        const toyReachable = toy.y >= toy.floorY - 95 * dpr;
+        if (horizontalClose && toyReachable) {
+          fetchStageRef.current = "returning";
+          fetchReturnStartedAtRef.current = now;
+          api.catchDesktopToy(instanceId).catch(() => {});
+        }
+      } else if (stage === "returning" && toy && toy.active) {
+        const timedOut = now - fetchReturnStartedAtRef.current > 4500;
+        if (step.arrivedAtChaseTarget || timedOut) {
+          fetchStageRef.current = "idle";
+          toyRef.current = null;
+          setIsChasing(false);
+          api
+            .completeToyFetch(instanceId)
+            .then((care) => {
+              setCareOverride(care);
+              showFloatingBurst("+18 Mood 💖");
+            })
+            .catch(() => {});
+        }
+      }
+
       if (step.moved) {
         tickInFlight = true;
         const targetX = Math.round(step.body.x);
         const targetY = Math.round(step.body.y);
-        lastProgrammaticPosRef.current = { x: targetX, y: targetY };
         try {
           await win.setPosition(new PhysicalPosition(targetX, targetY));
         } catch {
@@ -405,21 +514,24 @@ export function OverlayApp() {
       }
     }, 33);
 
-    const handleWindowMouseUp = () => {
+    const handleReleaseDrag = () => {
       if (draggingRef.current) {
-        draggingRef.current = false;
-        syncHitRects(false);
+        api.endOverlayDrag(instanceId).catch(() => {
+          draggingRef.current = false;
+        });
       }
     };
-    window.addEventListener("mouseup", handleWindowMouseUp);
+    window.addEventListener("mouseup", handleReleaseDrag);
+    window.addEventListener("blur", handleReleaseDrag);
 
     return () => {
       active = false;
       window.clearInterval(intervalId);
-      window.removeEventListener("mouseup", handleWindowMouseUp);
-      unlistenMoved?.();
+      window.removeEventListener("mouseup", handleReleaseDrag);
+      window.removeEventListener("blur", handleReleaseDrag);
+      unlistenDragEnd?.();
     };
-  }, [syncHitRects]);
+  }, [instanceId, showFloatingBurst, syncHitRects]);
 
   const slot: ActivePetSlot | null = useMemo(() => {
     if (!config) return null;
@@ -439,6 +551,15 @@ export function OverlayApp() {
 
   const activePet =
     pets.find((p) => p.id === slot?.petId) ?? pets[0] ?? null;
+
+  const careState: PetCareState = careOverride ??
+    config?.petCare?.[instanceId] ?? {
+      hunger: 85,
+      happiness: 85,
+      snacksEaten: 0,
+      fetchesPlayed: 0,
+      lastUpdatedUnix: 0,
+    };
 
   // Report live interactive DOM rects to Rust so empty transparent pixels stay click-through
   useEffect(() => {
@@ -461,6 +582,7 @@ export function OverlayApp() {
     slot,
     menuOpen,
     menuPinned,
+    feedTrayOpen,
     chatOpen,
     bubbleVisible,
     status.bubbleText,
@@ -468,16 +590,12 @@ export function OverlayApp() {
 
   const handleDragStart = (e: React.MouseEvent) => {
     if (e.button !== 0 || !isTauriRuntime()) return;
+    e.preventDefault();
     draggingRef.current = true;
-    dragMovedAtRef.current = performance.now();
     setIsWalking(false);
-    syncHitRects(true);
-    getCurrentWindow()
-      .startDragging()
-      .catch(() => {
-        draggingRef.current = false;
-        syncHitRects(false);
-      });
+    api.beginOverlayDrag(instanceId).catch(() => {
+      draggingRef.current = false;
+    });
   };
 
   const handleToggleDnd = async () => {
@@ -519,14 +637,65 @@ export function OverlayApp() {
     }
   };
 
-  const handlePatPet = () => {
-    api.triggerManualState(
-      "celebrate",
-      "Purr... keep shipping, you got this!",
-      instanceId,
-    );
-    setBubbleVisible(true);
+  const handlePatPet = async () => {
     closeMenu();
+    const updated = await api.patPet(instanceId);
+    setCareOverride(updated);
+    showFloatingBurst("+8 Mood 💖");
+    if (!isTauriRuntime()) {
+      setStatus((prev) => ({
+        ...prev,
+        state: "celebrate",
+        bubbleText: "Purr... keep shipping, you got this!",
+      }));
+    }
+    setBubbleVisible(true);
+  };
+
+  const handleFeedSnack = async (snack: (typeof SNACK_MENU)[number]) => {
+    closeMenu();
+    setDroppingSnack({ id: Date.now(), emoji: snack.emoji });
+    if (snackTimer.current) window.clearTimeout(snackTimer.current);
+    snackTimer.current = window.setTimeout(() => {
+      setDroppingSnack(null);
+    }, 900);
+
+    const updated = await api.feedPet(instanceId, snack.id);
+    setCareOverride(updated);
+    showFloatingBurst(`${snack.emoji} ${snack.bonus} 💖`);
+    if (!isTauriRuntime()) {
+      setStatus((prev) => ({
+        ...prev,
+        state: "celebrate",
+        bubbleText: `Nom nom! Loved that ${snack.label}!`,
+      }));
+    }
+    setBubbleVisible(true);
+  };
+
+  const handleThrowToy = async () => {
+    if (!activePet) return;
+    closeMenu();
+    const toyKind = toyKindForPet(activePet.id);
+    if (!isTauriRuntime()) {
+      await api.throwDesktopToy(instanceId, toyKind);
+      const updated = await api.completeToyFetch(instanceId);
+      setCareOverride(updated);
+      showFloatingBurst("🎾 Fetch! +18 Mood 💖");
+      setStatus((prev) => ({
+        ...prev,
+        state: "celebrate",
+        bubbleText: "Caught it! Best fetch ever — throw again!",
+      }));
+      setBubbleVisible(true);
+      return;
+    }
+    try {
+      await api.throwDesktopToy(instanceId, toyKind);
+      showFloatingBurst("🎾 Go fetch!");
+    } catch {
+      // Ignore if pet window hidden
+    }
   };
 
   if (!activePet || !config || !slot) {
@@ -535,7 +704,8 @@ export function OverlayApp() {
 
   const renderedState: PetState = status.dndActive
     ? "sleep"
-    : isWalking && (status.state === "idle" || status.state === "coding")
+    : isWalking &&
+        (isChasing || status.state === "idle" || status.state === "coding")
       ? "walk"
       : status.state;
 
@@ -602,67 +772,144 @@ export function OverlayApp() {
         )
       )}
 
-      {/* Unified Hover Wrapper (Menu + Zero-Gap Bridge + Pet Sprite) */}
+      {/* Unified Hover Wrapper (Menu + Snack Tray + Zero-Gap Bridge + Pet Sprite) */}
       <div
         data-testid="pet-hover-zone"
         onMouseEnter={handleHoverEnter}
         onMouseLeave={handleHoverLeave}
         className="group relative flex flex-col items-center"
       >
-        {/* Quick Action Strip with zero-gap pb-2 hover bridge */}
+        {/* Quick Action Strip + Snack Picker + Compact Hover Care Bars */}
         {(menuOpen || menuPinned) && !chatOpen && (
           <div
             ref={quickMenuRef}
             data-testid="pet-quick-menu"
             onMouseEnter={handleHoverEnter}
             onMouseDown={(e) => e.stopPropagation()}
-            className="pb-2"
+            className="flex flex-col items-center pb-2"
           >
-            <div className="flex items-center gap-1 rounded-full border border-[#333950] bg-[#151822]/95 px-2 py-1 shadow-xl backdrop-blur-md">
-              <button
-                type="button"
-                onClick={() => {
-                  setChatOpen((v) => !v);
-                  closeMenu();
-                }}
-                className="cursor-pointer rounded-full p-1.5 text-[#7be495] transition hover:bg-[#252a3b]"
-                title="Quick Chat"
-                aria-label="Quick Chat"
+            {/* Inline Snack Picker Tray (mounted only when Feed toggled) */}
+            {feedTrayOpen && (
+              <div
+                data-testid="pet-snack-tray"
+                className="mb-1.5 flex items-center gap-1 rounded-xl border border-[#333950] bg-[#151822]/95 px-1.5 py-1 shadow-xl backdrop-blur-md"
               >
-                <MessageSquare className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handlePatPet}
-                className="cursor-pointer rounded-full p-1.5 text-[#f6c967] transition hover:bg-[#252a3b]"
-                title="Pat Pet"
-                aria-label="Pat Pet"
+                {SNACK_MENU.map((snack) => (
+                  <button
+                    key={snack.id}
+                    type="button"
+                    onClick={() => handleFeedSnack(snack)}
+                    title={`Feed ${snack.label} (${snack.bonus})`}
+                    aria-label={`Feed ${snack.label}`}
+                    className="flex cursor-pointer flex-col items-center rounded-lg px-2 py-1 text-[10px] text-[#dce3f2] transition hover:bg-[#252a3b]"
+                  >
+                    <span className="text-sm leading-none">{snack.emoji}</span>
+                    <span className="mt-0.5 font-mono text-[9px] text-[#9aa3ba]">
+                      {snack.label}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="rounded-2xl border border-[#333950] bg-[#151822]/95 px-2 py-1.5 shadow-xl backdrop-blur-md">
+              <div className="flex items-center justify-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={handleThrowToy}
+                  className="cursor-pointer rounded-full p-1.5 text-[#4fd180] transition hover:bg-[#252a3b]"
+                  title="Throw Toy & Play Fetch"
+                  aria-label="Play Fetch"
+                >
+                  <Gamepad2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedTrayOpen((v) => !v)}
+                  className={`cursor-pointer rounded-full p-1.5 transition hover:bg-[#252a3b] ${
+                    feedTrayOpen
+                      ? "bg-[#f6c967]/20 text-[#f6c967]"
+                      : "text-[#f6c967]"
+                  }`}
+                  title="Feed Pet Snack"
+                  aria-label="Feed Pet"
+                >
+                  <Utensils className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePatPet}
+                  className="cursor-pointer rounded-full p-1.5 text-[#f46b7d] transition hover:bg-[#252a3b]"
+                  title="Pat Pet (+8 Mood)"
+                  aria-label="Pat Pet"
+                >
+                  <Heart className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatOpen((v) => !v);
+                    closeMenu();
+                  }}
+                  className="cursor-pointer rounded-full p-1.5 text-[#7be495] transition hover:bg-[#252a3b]"
+                  title="Quick Chat"
+                  aria-label="Quick Chat"
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleDnd}
+                  className={`cursor-pointer rounded-full p-1.5 transition hover:bg-[#252a3b] ${
+                    status.dndActive ? "text-[#f46b7d]" : "text-[#9aa3ba]"
+                  }`}
+                  title={
+                    status.dndActive
+                      ? "Disable Do Not Disturb"
+                      : "Enable Do Not Disturb"
+                  }
+                  aria-label="Toggle Do Not Disturb"
+                >
+                  <Moon className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeMenu();
+                    api.openHubWindow();
+                  }}
+                  className="cursor-pointer rounded-full p-1.5 text-[#6ee2f5] transition hover:bg-[#252a3b]"
+                  title="Open Control Hub"
+                  aria-label="Open Control Hub"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {/* Compact Cozy Care Bars (visible ONLY while hovering/pinned) */}
+              <div
+                data-testid="pet-care-bars"
+                className="mt-1 grid grid-cols-2 gap-2 border-t border-[#252a3b] pt-1 font-mono text-[9px] text-[#9aa3ba]"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handleToggleDnd}
-                className={`cursor-pointer rounded-full p-1.5 transition hover:bg-[#252a3b] ${
-                  status.dndActive ? "text-[#f46b7d]" : "text-[#9aa3ba]"
-                }`}
-                title={status.dndActive ? "Disable Do Not Disturb" : "Enable Do Not Disturb"}
-                aria-label="Toggle Do Not Disturb"
-              >
-                <Moon className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  closeMenu();
-                  api.openHubWindow();
-                }}
-                className="cursor-pointer rounded-full p-1.5 text-[#6ee2f5] transition hover:bg-[#252a3b]"
-                title="Open Control Hub"
-                aria-label="Open Control Hub"
-              >
-                <Settings className="h-3.5 w-3.5" />
-              </button>
+                <div className="flex items-center gap-1" title={`Fullness: ${careState.hunger}%`}>
+                  <span>🐟</span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#0e1017]">
+                    <div
+                      className="h-full rounded-full bg-[#f6c967] transition-all"
+                      style={{ width: `${careState.hunger}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-1" title={`Mood: ${careState.happiness}%`}>
+                  <span>💖</span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#0e1017]">
+                    <div
+                      className="h-full rounded-full bg-[#f46b7d] transition-all"
+                      style={{ width: `${careState.happiness}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -683,12 +930,31 @@ export function OverlayApp() {
               const next = !prev;
               menuPinnedRef.current = next;
               setMenuOpen(next);
+              if (!next) setFeedTrayOpen(false);
               return next;
             });
           }}
-          title="Drag & drop (with gravity!) • Double-click to chat • Hover or Right-click to pin menu"
+          title="Drag & drop anywhere • Hover to Play Fetch & Feed • Double-click to chat • Right-click to pin menu"
           className="relative flex cursor-grab flex-col items-center active:cursor-grabbing"
         >
+          {/* Non-interactive falling snack & floating mood burst particles */}
+          {droppingSnack && (
+            <span
+              key={droppingSnack.id}
+              className="animate-snack-drop pointer-events-none absolute -top-2 z-20 text-2xl drop-shadow"
+            >
+              {droppingSnack.emoji}
+            </span>
+          )}
+          {floatingBurst && (
+            <span
+              key={floatingBurst.id}
+              className="animate-float-heart pointer-events-none absolute -top-5 z-20 whitespace-nowrap rounded-full bg-[#151822]/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#ffd6dd] shadow"
+            >
+              {floatingBurst.text}
+            </span>
+          )}
+
           <div
             className={`transition-transform duration-150 ${
               facingLeft && isWalking ? "-scale-x-100" : ""

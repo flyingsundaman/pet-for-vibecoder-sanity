@@ -1,7 +1,17 @@
 import { useEffect, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { CopyPlus, Download, Plus, Save, Trash2, Upload, Users } from "lucide-react";
-import { api, isTauriRuntime } from "../lib/tauriApi";
+import {
+  CopyPlus,
+  Download,
+  Gamepad2,
+  Plus,
+  Save,
+  Trash2,
+  Upload,
+  Users,
+  Utensils,
+} from "lucide-react";
+import { api, isTauriRuntime, toyKindForPet } from "../lib/tauriApi";
 import { SpriteCanvas } from "../overlay/SpriteCanvas";
 import {
   ALL_PET_STATES,
@@ -317,6 +327,13 @@ export function PetStudioTab({
         <div className="space-y-2.5">
           {activeSlots.map((slot) => {
             const petObj = pets.find((p) => p.id === slot.petId) ?? pets[0];
+            const care = config.petCare?.[slot.instanceId] ?? {
+              hunger: 85,
+              happiness: 85,
+              snacksEaten: 0,
+              fetchesPlayed: 0,
+              lastUpdatedUnix: 0,
+            };
             return (
               <div
                 key={slot.instanceId}
@@ -350,13 +367,50 @@ export function PetStudioTab({
                       aria-label="Pet slot label"
                       className="w-36 rounded border border-transparent bg-transparent px-1 text-xs font-semibold text-white hover:border-[#2d3347] focus:border-[#7be495] focus:bg-[#151822] focus:outline-none"
                     />
-                    <div className="font-mono text-[10px] text-[#68718a]">
-                      {slot.instanceId === "primary" ? "primary window" : slot.instanceId}
+                    <div className="flex items-center gap-2 font-mono text-[10px] text-[#848ea6]">
+                      <span className="text-[#f6c967]">Full {care.hunger}%</span>
+                      <span className="text-[#f46b7d]">Mood {care.happiness}%</span>
+                      <span className="text-[#68718a]">
+                        · {care.snacksEaten} fed · {care.fetchesPlayed} fetch
+                      </span>
                     </div>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await api.feedPet(slot.instanceId, "fish");
+                        setNotice(`Fed ${slot.label} a fresh Tuna snack!`);
+                      } catch (err) {
+                        setNotice(`Feed failed: ${String(err)}`);
+                      }
+                    }}
+                    className="flex items-center gap-1 rounded-lg border border-[#f6c967]/40 bg-[#f6c967]/10 px-2 py-1.5 text-[11px] font-medium text-[#f6c967] transition hover:bg-[#f6c967]/20"
+                    title="Feed Tuna Snack"
+                  >
+                    <Utensils className="h-3 w-3" />
+                    Feed
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await api.throwDesktopToy(slot.instanceId, toyKindForPet(slot.petId));
+                        setNotice(`Threw toy for ${slot.label} — watch your desktop!`);
+                      } catch (err) {
+                        setNotice(`Play failed: ${String(err)}`);
+                      }
+                    }}
+                    className="flex items-center gap-1 rounded-lg border border-[#7be495]/40 bg-[#4fd180]/10 px-2 py-1.5 text-[11px] font-medium text-[#7be495] transition hover:bg-[#4fd180]/20"
+                    title="Throw Toy Across Desktop"
+                  >
+                    <Gamepad2 className="h-3 w-3" />
+                    Play
+                  </button>
+
                   <select
                     value={slot.petId}
                     onChange={(e) =>
@@ -393,7 +447,7 @@ export function PetStudioTab({
                       updateSlot(slot.instanceId, { scale: Number(e.target.value) })
                     }
                     aria-label="Scale"
-                    className="rounded-lg border border-[#2d3347] bg-[#151822] px-2 py-1.5 font-mono text-xs text-[#7be495] focus:border-[#7be495] focus:outline-none"
+                    className="rounded-lg border border-[#2d3347] bg-[#151822] px-2.5 py-1.5 font-mono text-xs text-[#7be495] focus:border-[#7be495] focus:outline-none"
                   >
                     {[1.25, 1.5, 2.0, 2.5, 3.0].map((sc) => (
                       <option key={sc} value={sc}>

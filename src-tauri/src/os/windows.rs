@@ -11,14 +11,15 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetForegroundWindow, GetMessageW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, EnumWindows, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, TranslateMessage,
+    EVENT_SYSTEM_FOREGROUND, MSG, SM_SWAPBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 static EVENT_TX: OnceLock<UnboundedSender<ActiveWindowInfo>> = OnceLock::new();
@@ -187,5 +188,13 @@ impl OsPlatformAdapter for WindowsAdapter {
                 DispatchMessageW(&msg);
             }
         });
+    }
+
+    fn is_primary_mouse_button_down(&self) -> Option<bool> {
+        unsafe {
+            let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+            let vkey = if swapped { VK_RBUTTON } else { VK_LBUTTON } as i32;
+            Some((GetAsyncKeyState(vkey) as u16 & 0x8000) != 0)
+        }
     }
 }

@@ -357,6 +357,103 @@ describe("petPhysics gravity & autonomous roaming", () => {
     expect(pausedStep.walking).toBe(false);
     expect(pausedStep.body.x).toBe(xBeforePause);
   });
+
+  it("handles high-lift negative window Y smoothly without ceiling snap glitches and chases thrown toys", () => {
+    const highLiftBounds: DesktopBounds = {
+      ...bounds,
+      minY: -204, // transparent headroom above sprite allows pet head to reach top of monitor
+    };
+    let lifted = createInitialPhysicsBody(400, -190, false, () => 0.5);
+    lifted.vx = 420; // tossed to the right
+
+    const firstStep = stepPetPhysics(
+      lifted,
+      highLiftBounds,
+      { gravityEnabled: true, roamingEnabled: true, paused: false },
+      0.033,
+      () => 0.5,
+    );
+    // Must stay near -190 on first frame (NO violent teleport down to y=0!)
+    expect(firstStep.body.y).toBeLessThan(-150);
+    expect(firstStep.body.x).toBeGreaterThan(400);
+
+    // Grounded pet sprints rapidly toward thrown toy target and signals arrival
+    let chaser = createInitialPhysicsBody(200, 700, true, () => 0.5);
+    let arrived = false;
+    for (let i = 0; i < 80; i++) {
+      const res = stepPetPhysics(
+        chaser,
+        highLiftBounds,
+        {
+          gravityEnabled: true,
+          roamingEnabled: true,
+          paused: false,
+          chaseTarget: { targetX: 600, speedMultiplier: 3.4, stopToleranceLogical: 18 },
+        },
+        0.033,
+        () => 0.5,
+      );
+      chaser = res.body;
+      if (res.arrivedAtChaseTarget) {
+        arrived = true;
+        break;
+      }
+    }
+    expect(arrived).toBe(true);
+    expect(Math.abs(chaser.x - 600)).toBeLessThanOrEqual(20);
+  });
+});
+
+describe("OverlayApp feeding & fetch play", () => {
+  it("opens snack tray to feed pet and triggers desktop toy fetch from floating quick menu", async () => {
+    const feedSpy = vi.spyOn(api, "feedPet").mockResolvedValue({
+      hunger: 100,
+      happiness: 97,
+      snacksEaten: 1,
+      fetchesPlayed: 0,
+      lastUpdatedUnix: 1000,
+    });
+    const throwSpy = vi.spyOn(api, "throwDesktopToy").mockResolvedValue({
+      active: true,
+      ownerInstanceId: "primary",
+      toyKind: "yarn",
+      phase: "flying",
+      x: 520,
+      y: 680,
+      floorY: 700,
+      homeX: 200,
+      dpr: 1,
+      rotation: 0,
+    });
+    const completeSpy = vi.spyOn(api, "completeToyFetch").mockResolvedValue({
+      hunger: 96,
+      happiness: 100,
+      snacksEaten: 1,
+      fetchesPlayed: 1,
+      lastUpdatedUnix: 1010,
+    });
+
+    render(<OverlayApp />);
+    const hoverZone = await screen.findByTestId("pet-hover-zone");
+    fireEvent.mouseEnter(hoverZone);
+
+    // Hover care bars & Feed button mount
+    expect(await screen.findByTestId("pet-care-bars")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Feed Pet/i }));
+    expect(await screen.findByTestId("pet-snack-tray")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Feed Ramen/i }));
+    await waitFor(() => expect(feedSpy).toHaveBeenCalledWith("primary", "ramen"));
+
+    // Hover again and trigger Play Fetch
+    fireEvent.mouseEnter(hoverZone);
+    fireEvent.click(await screen.findByRole("button", { name: /Play Fetch/i }));
+    await waitFor(() => expect(throwSpy).toHaveBeenCalledWith("primary", "yarn"));
+
+    feedSpy.mockRestore();
+    throwSpy.mockRestore();
+    completeSpy.mockRestore();
+  });
 });
 
 describe("AiTab active model presets", () => {

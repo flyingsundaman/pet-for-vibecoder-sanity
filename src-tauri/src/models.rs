@@ -244,6 +244,8 @@ pub struct AppConfig {
     pub ai: AiConfig,
     pub sanity: SanityConfig,
     pub webhook: WebhookConfig,
+    #[serde(default)]
+    pub pet_care: HashMap<String, PetCareState>,
 }
 
 impl Default for AppConfig {
@@ -264,6 +266,7 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             sanity: SanityConfig::default(),
             webhook: WebhookConfig::default(),
+            pet_care: HashMap::new(),
         }
     }
 }
@@ -532,6 +535,155 @@ pub fn point_in_hit_rects(lx: f64, ly: f64, rects: &[OverlayHitRect], pad: f64) 
     })
 }
 
+fn default_care_level() -> u8 {
+    85
+}
+
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetCareState {
+    #[serde(default = "default_care_level")]
+    pub hunger: u8,
+    #[serde(default = "default_care_level")]
+    pub happiness: u8,
+    #[serde(default)]
+    pub snacks_eaten: u32,
+    #[serde(default)]
+    pub fetches_played: u32,
+    #[serde(default)]
+    pub last_updated_unix: u64,
+}
+
+impl Default for PetCareState {
+    fn default() -> Self {
+        Self {
+            hunger: 85,
+            happiness: 85,
+            snacks_eaten: 0,
+            fetches_played: 0,
+            last_updated_unix: now_unix_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SnackKind {
+    Fish,
+    Ramen,
+    Donut,
+    Matcha,
+}
+
+impl SnackKind {
+    pub fn nutrition(self) -> (u8, u8, &'static str) {
+        match self {
+            SnackKind::Fish => (28, 8, "Nom nom! Fresh tuna hits the spot!"),
+            SnackKind::Ramen => (35, 12, "Slurp! Hot ramen fuel for shipping!"),
+            SnackKind::Donut => (18, 18, "Sweet glazed donut — instant dopamine!"),
+            SnackKind::Matcha => (15, 15, "Iced matcha boost! Ready to vibe-code!"),
+        }
+    }
+}
+
+impl PetCareState {
+    pub fn feed(&mut self, snack: SnackKind, now_secs: u64) -> &'static str {
+        let (hunger_gain, mood_gain, reaction) = snack.nutrition();
+        self.hunger = self.hunger.saturating_add(hunger_gain).min(100);
+        self.happiness = self.happiness.saturating_add(mood_gain).min(100);
+        self.snacks_eaten = self.snacks_eaten.saturating_add(1);
+        self.last_updated_unix = now_secs;
+        reaction
+    }
+
+    pub fn pat(&mut self, now_secs: u64) {
+        self.happiness = self.happiness.saturating_add(8).min(100);
+        self.last_updated_unix = now_secs;
+    }
+
+    pub fn complete_fetch(&mut self, now_secs: u64) {
+        self.happiness = self.happiness.saturating_add(18).min(100);
+        // Gentle energy burn without ever dropping below cozy floor
+        self.hunger = self.hunger.saturating_sub(4).max(15);
+        self.fetches_played = self.fetches_played.saturating_add(1);
+        self.last_updated_unix = now_secs;
+    }
+
+    /// Cozy gentle decay: never dies, never punishes busy coders (soft floors 15 hunger / 20 mood).
+    /// Returns true if any value changed.
+    pub fn apply_cozy_decay(&mut self, now_secs: u64) -> bool {
+        if self.last_updated_unix == 0 {
+            self.last_updated_unix = now_secs;
+            return false;
+        }
+        let elapsed = now_secs.saturating_sub(self.last_updated_unix);
+        let hunger_drop = (elapsed / 240).min(85) as u8;
+        let mood_drop = (elapsed / 360).min(80) as u8;
+        if hunger_drop == 0 && mood_drop == 0 {
+            return false;
+        }
+        let prev_h = self.hunger;
+        let prev_m = self.happiness;
+        self.hunger = self.hunger.saturating_sub(hunger_drop).max(15);
+        self.happiness = self.happiness.saturating_sub(mood_drop).max(20);
+        // Advance timestamp by exact consumed steps so remainder carries over cleanly
+        let consumed = (hunger_drop as u64 * 240).max(mood_drop as u64 * 360);
+        self.last_updated_unix = self.last_updated_unix.saturating_add(consumed);
+        self.hunger != prev_h || self.happiness != prev_m
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToyKind {
+    Yarn,
+    Star,
+    Bubble,
+    Ball,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToyPhase {
+    Flying,
+    Settled,
+    Carried,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopToyEvent {
+    pub active: bool,
+    pub owner_instance_id: String,
+    pub toy_kind: ToyKind,
+    pub phase: ToyPhase,
+    /// Center of the toy in physical screen coordinates.
+    pub x: f64,
+    pub y: f64,
+    pub floor_y: f64,
+    pub home_x: f64,
+    pub dpr: f64,
+    pub rotation: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayDragEndedEvent {
+    pub instance_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub moved: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,6 +709,34 @@ mod tests {
         assert!(point_in_hit_rects(150.0, 180.0, &[sprite, menu], 4.0));
         // Space still above the menu remains click-through
         assert!(!point_in_hit_rects(150.0, 80.0, &[sprite, menu], 4.0));
+    }
+
+    #[test]
+    fn cozy_pet_care_feeds_fetches_and_respects_soft_floors() {
+        let mut care = PetCareState {
+            hunger: 60,
+            happiness: 70,
+            snacks_eaten: 0,
+            fetches_played: 0,
+            last_updated_unix: 1_000,
+        };
+
+        let reaction = care.feed(SnackKind::Ramen, 1_100);
+        assert!(reaction.contains("ramen"));
+        assert_eq!(care.hunger, 95);
+        assert_eq!(care.happiness, 82);
+        assert_eq!(care.snacks_eaten, 1);
+
+        care.complete_fetch(1_200);
+        assert_eq!(care.happiness, 100); // clamped at 100
+        assert_eq!(care.hunger, 91); // mild playful energy burn
+        assert_eq!(care.fetches_played, 1);
+
+        // Even after 24 hours away, cozy mode never drops below soft floors (15 hunger, 20 mood)
+        let changed = care.apply_cozy_decay(1_200 + 86_400);
+        assert!(changed);
+        assert_eq!(care.hunger, 15);
+        assert_eq!(care.happiness, 20);
     }
 }
 

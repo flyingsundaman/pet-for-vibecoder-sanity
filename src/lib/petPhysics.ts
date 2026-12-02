@@ -17,10 +17,20 @@ export interface PetPhysicsBody {
   facingLeft: boolean;
 }
 
+export interface ChaseTarget {
+  /** Target window physical X position to run toward. */
+  targetX: number;
+  /** Speed multiplier over regular strolling (default 3.2x). */
+  speedMultiplier?: number;
+  /** Stop tolerance in logical pixels (default 14). */
+  stopToleranceLogical?: number;
+}
+
 export interface PetPhysicsOptions {
   gravityEnabled: boolean;
   roamingEnabled: boolean;
   paused: boolean;
+  chaseTarget?: ChaseTarget | null;
 }
 
 export interface PetPhysicsStepResult {
@@ -28,6 +38,7 @@ export interface PetPhysicsStepResult {
   moved: boolean;
   walking: boolean;
   falling: boolean;
+  arrivedAtChaseTarget: boolean;
 }
 
 const GRAVITY_LOGICAL_PX_S2 = 1850;
@@ -55,9 +66,9 @@ export function createInitialPhysicsBody(
 }
 
 /**
- * Pure physics & autonomous roaming step (30Hz) for desktop pet overlay windows.
- * Handles realistic gravity + taskbar floor landing bounce, and autonomous strolls
- * along the taskbar with automatic edge turnaround.
+ * Pure physics, toss momentum, chase-fetch steering, and autonomous roaming step (30Hz).
+ * Supports negative `bounds.minY` (transparent headroom above the pet sprite) so lifting
+ * the pet flush to the top of the monitor never triggers ceiling snap-back glitches.
  */
 export function stepPetPhysics(
   prev: PetPhysicsBody,
@@ -76,7 +87,7 @@ export function stepPetPhysics(
 
   let falling = false;
 
-  // 1. Vertical Gravity & Taskbar Landing Bounce
+  // 1. Vertical Gravity, Airborne Toss Momentum & Taskbar Landing Bounce
   if (opts.gravityEnabled) {
     if (next.y < bounds.floorY - 0.5 || next.vy < 0) {
       next.grounded = false;
@@ -87,14 +98,31 @@ export function stepPetPhysics(
       );
       next.y += next.vy * dt;
 
+      // Apply playful horizontal toss momentum while airborne
+      if (Math.abs(next.vx) > 2) {
+        next.x += next.vx * dt;
+        next.vx *= 0.985;
+        if (next.x <= bounds.minX) {
+          next.x = bounds.minX;
+          next.vx = Math.abs(next.vx) * 0.48;
+          next.facingLeft = false;
+        } else if (next.x >= bounds.maxX) {
+          next.x = bounds.maxX;
+          next.vx = -Math.abs(next.vx) * 0.48;
+          next.facingLeft = true;
+        }
+      }
+
       if (next.y >= bounds.floorY) {
         next.y = bounds.floorY;
         if (next.vy > BOUNCE_MIN_IMPACT_LOGICAL * dpr) {
           // Cute damped landing bounce
           next.vy = -next.vy * BOUNCE_RESTITUTION;
+          next.vx *= 0.55;
           next.grounded = false;
         } else {
           next.vy = 0;
+          next.vx = 0;
           next.grounded = true;
           falling = false;
         }
@@ -106,18 +134,42 @@ export function stepPetPhysics(
     }
   } else {
     next.vy = 0;
+    next.vx = 0;
     next.grounded = true;
   }
 
-  // Clamp top ceiling
+  // Clamp top ceiling (supports negative minY matching transparent headroom above sprite)
   if (next.y < bounds.minY) {
     next.y = bounds.minY;
     if (next.vy < 0) next.vy = 0;
   }
 
-  // 2. Horizontal Autonomous Roaming (only when grounded and not paused)
+  // 2. Active Fetch Chase / Return Steering OR Horizontal Autonomous Roaming
   let walking = false;
-  if (opts.roamingEnabled && !opts.paused && next.grounded) {
+  let arrivedAtChaseTarget = false;
+
+  if (opts.chaseTarget && next.grounded) {
+    const clampedTarget = Math.min(
+      Math.max(opts.chaseTarget.targetX, bounds.minX),
+      bounds.maxX,
+    );
+    const delta = clampedTarget - next.x;
+    const tol = (opts.chaseTarget.stopToleranceLogical ?? 14) * dpr;
+    if (Math.abs(delta) <= tol) {
+      next.vx = 0;
+      next.mode = "rest";
+      arrivedAtChaseTarget = true;
+    } else {
+      const mult = opts.chaseTarget.speedMultiplier ?? 3.2;
+      const speed = WALK_SPEED_LOGICAL * mult * dpr;
+      const stepDist = Math.min(Math.abs(delta), speed * dt);
+      next.facingLeft = delta < 0;
+      next.vx = delta < 0 ? -speed : speed;
+      next.x += delta < 0 ? -stepDist : stepDist;
+      next.mode = "walk";
+      walking = true;
+    }
+  } else if (opts.roamingEnabled && !opts.paused && next.grounded) {
     next.modeTimerSecs -= dt;
     if (next.modeTimerSecs <= 0) {
       if (next.mode === "rest") {
@@ -158,7 +210,9 @@ export function stepPetPhysics(
       next.vx = 0;
     }
   } else {
-    next.vx = 0;
+    if (next.grounded) {
+      next.vx = 0;
+    }
     if (opts.paused && next.mode === "walk") {
       next.mode = "rest";
       next.modeTimerSecs = 2.5;
@@ -169,5 +223,5 @@ export function stepPetPhysics(
     Math.round(next.x) !== Math.round(prev.x) ||
     Math.round(next.y) !== Math.round(prev.y);
 
-  return { body: next, moved, walking, falling };
+  return { body: next, moved, walking, falling, arrivedAtChaseTarget };
 }
