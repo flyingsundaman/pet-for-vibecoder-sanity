@@ -38,6 +38,7 @@ export interface PetPhysicsStepResult {
   moved: boolean;
   walking: boolean;
   falling: boolean;
+  landed: boolean;
   arrivedAtChaseTarget: boolean;
 }
 
@@ -86,6 +87,7 @@ export function stepPetPhysics(
   if (next.x > bounds.maxX) next.x = bounds.maxX;
 
   let falling = false;
+  let landed = false;
 
   // 1. Vertical Gravity, Airborne Toss Momentum & Taskbar Landing Bounce
   if (opts.gravityEnabled) {
@@ -114,17 +116,22 @@ export function stepPetPhysics(
       }
 
       if (next.y >= bounds.floorY) {
+        const impactSpeed = next.vy;
         next.y = bounds.floorY;
-        if (next.vy > BOUNCE_MIN_IMPACT_LOGICAL * dpr) {
-          // Cute damped landing bounce
-          next.vy = -next.vy * BOUNCE_RESTITUTION;
+        if (impactSpeed > BOUNCE_MIN_IMPACT_LOGICAL * dpr) {
+          // Cute damped landing bounce + touchdown squash trigger
+          next.vy = -impactSpeed * BOUNCE_RESTITUTION;
           next.vx *= 0.55;
           next.grounded = false;
+          landed = true;
         } else {
           next.vy = 0;
           next.vx = 0;
           next.grounded = true;
           falling = false;
+          if (!prev.grounded && impactSpeed > 90 * dpr) {
+            landed = true;
+          }
         }
       }
     } else {
@@ -223,5 +230,5 @@ export function stepPetPhysics(
     Math.round(next.x) !== Math.round(prev.x) ||
     Math.round(next.y) !== Math.round(prev.y);
 
-  return { body: next, moved, walking, falling, arrivedAtChaseTarget };
+  return { body: next, moved, walking, falling, landed, arrivedAtChaseTarget };
 }

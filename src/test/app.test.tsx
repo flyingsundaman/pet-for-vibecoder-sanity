@@ -303,9 +303,10 @@ describe("petPhysics gravity & autonomous roaming", () => {
     scaleFactor: 1,
   };
 
-  it("drops a mid-air pet with gravity until it lands cleanly on the taskbar floor", () => {
+  it("drops a mid-air pet with gravity until it lands cleanly on the taskbar floor and signals touchdown", () => {
     let body = createInitialPhysicsBody(400, 100, false, () => 0.5);
     let sawBounce = false;
+    let sawLanded = false;
 
     for (let i = 0; i < 120; i++) {
       const res = stepPetPhysics(
@@ -317,9 +318,11 @@ describe("petPhysics gravity & autonomous roaming", () => {
       );
       body = res.body;
       if (body.vy < 0) sawBounce = true;
+      if (res.landed) sawLanded = true;
     }
 
     expect(sawBounce).toBe(true);
+    expect(sawLanded).toBe(true);
     expect(body.grounded).toBe(true);
     expect(body.y).toBe(bounds.floorY);
     expect(body.vy).toBe(0);
@@ -404,7 +407,7 @@ describe("petPhysics gravity & autonomous roaming", () => {
   });
 });
 
-describe("OverlayApp feeding & fetch play", () => {
+describe("OverlayApp feeding, petting & fetch play", () => {
   it("opens snack tray to feed pet and triggers desktop toy fetch from floating quick menu", async () => {
     const feedSpy = vi.spyOn(api, "feedPet").mockResolvedValue({
       hunger: 100,
@@ -416,7 +419,9 @@ describe("OverlayApp feeding & fetch play", () => {
     const throwSpy = vi.spyOn(api, "throwDesktopToy").mockResolvedValue({
       active: true,
       ownerInstanceId: "primary",
+      mode: "toy",
       toyKind: "yarn",
+      snackKind: null,
       phase: "flying",
       x: 520,
       y: 680,
@@ -424,6 +429,9 @@ describe("OverlayApp feeding & fetch play", () => {
       homeX: 200,
       dpr: 1,
       rotation: 0,
+      bounces: 0,
+      canCatch: false,
+      interactive: false,
     });
     const completeSpy = vi.spyOn(api, "completeToyFetch").mockResolvedValue({
       hunger: 96,
@@ -453,6 +461,23 @@ describe("OverlayApp feeding & fetch play", () => {
     feedSpy.mockRestore();
     throwSpy.mockRestore();
     completeSpy.mockRestore();
+  });
+
+  it("single-clicking the pet sprite triggers tactile pat without opening menu", async () => {
+    const patSpy = vi.spyOn(api, "patPet").mockResolvedValue({
+      hunger: 85,
+      happiness: 93,
+      snacksEaten: 0,
+      fetchesPlayed: 0,
+      lastUpdatedUnix: 1020,
+    });
+
+    render(<OverlayApp />);
+    const hitbox = await screen.findByTestId("pet-sprite-hitbox");
+    fireEvent.mouseDown(hitbox, { button: 0 });
+    await waitFor(() => expect(patSpy).toHaveBeenCalledWith("primary"), { timeout: 1000 });
+
+    patSpy.mockRestore();
   });
 });
 

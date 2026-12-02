@@ -360,10 +360,19 @@ export function PetStudioTab({
                   </div>
                   <div className="space-y-1">
                     <input
-                      value={slot.label}
-                      onChange={(e) =>
-                        updateSlot(slot.instanceId, { label: e.target.value })
-                      }
+                      key={`${slot.instanceId}-${slot.label}`}
+                      defaultValue={slot.label}
+                      onBlur={(e) => {
+                        const trimmed = e.target.value.trim();
+                        if (trimmed && trimmed !== slot.label) {
+                          updateSlot(slot.instanceId, { label: trimmed });
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
                       aria-label="Pet slot label"
                       className="w-36 rounded border border-transparent bg-transparent px-1 text-xs font-semibold text-white hover:border-[#2d3347] focus:border-[#7be495] focus:bg-[#151822] focus:outline-none"
                     />
@@ -382,14 +391,19 @@ export function PetStudioTab({
                     type="button"
                     onClick={async () => {
                       try {
-                        await api.feedPet(slot.instanceId, "fish");
-                        setNotice(`Fed ${slot.label} a fresh Tuna snack!`);
+                        if (isTauriRuntime() && config.overlayVisible && slot.enabled) {
+                          await api.dropPetFood(slot.instanceId, "fish");
+                          setNotice(`Dropped fresh Tuna for ${slot.label} — watch it run over & eat!`);
+                        } else {
+                          await api.feedPet(slot.instanceId, "fish");
+                          setNotice(`Fed ${slot.label} a fresh Tuna snack!`);
+                        }
                       } catch (err) {
                         setNotice(`Feed failed: ${String(err)}`);
                       }
                     }}
                     className="flex items-center gap-1 rounded-lg border border-[#f6c967]/40 bg-[#f6c967]/10 px-2 py-1.5 text-[11px] font-medium text-[#f6c967] transition hover:bg-[#f6c967]/20"
-                    title="Feed Tuna Snack"
+                    title="Drop Fresh Tuna Snack"
                   >
                     <Utensils className="h-3 w-3" />
                     Feed

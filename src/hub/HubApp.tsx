@@ -44,7 +44,7 @@ export function HubApp() {
   const [tab, setTab] = useState<HubTab>("hooks");
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [pets, setPets] = useState<PetSummary[]>([]);
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [appVersion, setAppVersion] = useState("0.5.1");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -62,7 +62,11 @@ export function HubApp() {
   });
 
   const refreshPets = async () => {
-    setPets(await api.listPets());
+    try {
+      setPets(await api.listPets());
+    } catch {
+      // Keep existing pet list on transient read error
+    }
   };
 
   const handleCheckUpdates = useCallback(async (manual = true) => {
@@ -115,12 +119,16 @@ export function HubApp() {
       api.listPets(),
       api.getRuntimeStatus(),
       api.getAppVersion(),
-    ]).then(([cfg, petList, rt, ver]) => {
-      setConfig(cfg);
-      setPets(petList);
-      setStatus(rt);
-      setAppVersion(ver);
-    });
+    ])
+      .then(([cfg, petList, rt, ver]) => {
+        setConfig(cfg);
+        setPets(petList);
+        setStatus(rt);
+        setAppVersion(ver);
+      })
+      .catch((err) => {
+        setUpdateMessage(`Startup sync failed: ${String(err)}`);
+      });
 
     api
       .onStatusChanged((next) => {
@@ -128,23 +136,27 @@ export function HubApp() {
           setStatus(next);
         }
       })
-      .then((fn) => (unlistenStatus = fn));
-    api.onConfigUpdated(setConfig).then((fn) => (unlistenCfg = fn));
-    api.onPetsUpdated(() => refreshPets()).then((fn) => (unlistenPets = fn));
+      .then((fn) => (unlistenStatus = fn))
+      .catch(() => {});
+    api.onConfigUpdated(setConfig).then((fn) => (unlistenCfg = fn)).catch(() => {});
+    api.onPetsUpdated(() => refreshPets()).then((fn) => (unlistenPets = fn)).catch(() => {});
     api
       .onUpdateAvailable((info) => {
         setUpdateInfo(info);
         setUpdateBannerDismissed(false);
       })
-      .then((fn) => (unlistenUpdateAvail = fn));
+      .then((fn) => (unlistenUpdateAvail = fn))
+      .catch(() => {});
     api
       .onUpdateProgress((ev) => setUpdateProgress(ev))
-      .then((fn) => (unlistenUpdateProg = fn));
+      .then((fn) => (unlistenUpdateProg = fn))
+      .catch(() => {});
     api
       .onTriggerUpdateCheck(() => {
         handleCheckUpdates(true);
       })
-      .then((fn) => (unlistenTriggerUpdate = fn));
+      .then((fn) => (unlistenTriggerUpdate = fn))
+      .catch(() => {});
 
     return () => {
       unlistenStatus?.();
@@ -157,8 +169,12 @@ export function HubApp() {
   }, [handleCheckUpdates]);
 
   const handleSaveConfig = async (next: AppConfig) => {
-    const saved = await api.saveConfig(next);
-    setConfig(saved);
+    try {
+      const saved = await api.saveConfig(next);
+      setConfig(saved);
+    } catch (err) {
+      setUpdateMessage(`Save failed: ${String(err)}`);
+    }
   };
 
   if (!config) {

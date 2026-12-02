@@ -70,14 +70,18 @@ export function AiTab({ config, onSave }: AiTabProps) {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (apiKeyInput.trim()) {
-      await api.setAiApiKey(draftAi.provider, apiKeyInput.trim());
-      setApiKeyInput("");
-      setHasKey(true);
+    try {
+      if (apiKeyInput.trim()) {
+        await api.setAiApiKey(draftAi.provider, apiKeyInput.trim());
+        setApiKeyInput("");
+        setHasKey(true);
+      }
+      await onSave({ ...config, ai: draftAi });
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2000);
+    } catch (err) {
+      setTestResult(`Error: ${String(err)}`);
     }
-    await onSave({ ...config, ai: draftAi });
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2000);
   };
 
   const handleTest = async () => {

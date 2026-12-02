@@ -262,12 +262,22 @@ export type SnackKind = "fish" | "ramen" | "donut" | "matcha";
 
 export type ToyKind = "yarn" | "star" | "bubble" | "ball";
 
-export type ToyPhase = "flying" | "settled" | "carried";
+export type DesktopPropMode = "toy" | "food";
+
+export type ToyPhase =
+  | "flying"
+  | "settled"
+  | "carried"
+  | "ready"
+  | "grabbed"
+  | "eating";
 
 export interface DesktopToyEvent {
   active: boolean;
   ownerInstanceId: string;
+  mode: DesktopPropMode;
   toyKind: ToyKind;
+  snackKind?: SnackKind | null;
   phase: ToyPhase;
   x: number;
   y: number;
@@ -275,6 +285,9 @@ export interface DesktopToyEvent {
   homeX: number;
   dpr: number;
   rotation: number;
+  bounces: number;
+  canCatch: boolean;
+  interactive: boolean;
 }
 
 export interface OverlayDragEndedEvent {
@@ -284,6 +297,13 @@ export interface OverlayDragEndedEvent {
   vx: number;
   vy: number;
   moved: boolean;
+}
+
+export interface OverlayDragMotionEvent {
+  instanceId: string;
+  dragging: boolean;
+  tiltDeg: number;
+  liftedHigh: boolean;
 }
 
 

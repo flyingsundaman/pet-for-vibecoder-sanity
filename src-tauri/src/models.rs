@@ -651,10 +651,20 @@ pub enum ToyKind {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum DesktopPropMode {
+    Toy,
+    Food,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ToyPhase {
     Flying,
     Settled,
     Carried,
+    Ready,
+    Grabbed,
+    Eating,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -662,15 +672,22 @@ pub enum ToyPhase {
 pub struct DesktopToyEvent {
     pub active: bool,
     pub owner_instance_id: String,
+    pub mode: DesktopPropMode,
     pub toy_kind: ToyKind,
+    pub snack_kind: Option<SnackKind>,
     pub phase: ToyPhase,
-    /// Center of the toy in physical screen coordinates.
+    /// Center of the toy/food in physical screen coordinates.
     pub x: f64,
     pub y: f64,
     pub floor_y: f64,
     pub home_x: f64,
     pub dpr: f64,
     pub rotation: f64,
+    pub bounces: u32,
+    /// True only once the toy/food has completed enough flight/bounce so the pet never catches on frame 0.
+    pub can_catch: bool,
+    /// True when user can grab-and-fling or click-rethrow the toy directly on screen.
+    pub interactive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -682,6 +699,44 @@ pub struct OverlayDragEndedEvent {
     pub vx: f64,
     pub vy: f64,
     pub moved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayDragMotionEvent {
+    pub instance_id: String,
+    pub dragging: bool,
+    pub tilt_deg: f64,
+    pub lifted_high: bool,
+}
+
+/// Prevents the frame-0 instant-catch bug by requiring a real visible flight + floor bounce before catch/eat.
+pub fn compute_prop_can_catch(
+    mode: DesktopPropMode,
+    phase: ToyPhase,
+    elapsed_ms: u64,
+    bounces: u32,
+) -> bool {
+    match phase {
+        ToyPhase::Settled => true,
+        ToyPhase::Flying => {
+            let min_ms = match mode {
+                DesktopPropMode::Toy => 620,
+                DesktopPropMode::Food => 380,
+            };
+            elapsed_ms >= min_ms && bounces >= 1
+        }
+        ToyPhase::Carried | ToyPhase::Ready | ToyPhase::Grabbed | ToyPhase::Eating => false,
+    }
+}
+
+/// Gently caps drag release velocity so lifting upward never slams the pet into the top screen edge.
+pub fn clamp_drag_release_velocity(vx: f64, vy: f64, dpr: f64) -> (f64, f64) {
+    let scale = dpr.max(0.5);
+    let max_x = 1050.0 * scale;
+    let min_up_y = -420.0 * scale;
+    let max_down_y = 950.0 * scale;
+    (vx.clamp(-max_x, max_x), vy.clamp(min_up_y, max_down_y))
 }
 
 #[cfg(test)]
@@ -737,6 +792,32 @@ mod tests {
         assert!(changed);
         assert_eq!(care.hunger, 15);
         assert_eq!(care.happiness, 20);
+    }
+
+    #[test]
+    fn desktop_prop_never_allows_frame_zero_instant_catch() {
+        // Right after throw (t=33ms, 0 bounces): must NOT be catchable!
+        assert!(!compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Flying, 33, 0));
+        // Still mid-first-arc even at 700ms with 0 bounces: must wait for first bounce
+        assert!(!compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Flying, 700, 0));
+        // Bounced quickly at 200ms: still wait for minimum flight time
+        assert!(!compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Flying, 200, 1));
+        // After flying >= 620ms and bouncing at least once: catchable!
+        assert!(compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Flying, 650, 1));
+        // Food settles faster (380ms + 1 bounce)
+        assert!(!compute_prop_can_catch(DesktopPropMode::Food, ToyPhase::Flying, 150, 0));
+        assert!(compute_prop_can_catch(DesktopPropMode::Food, ToyPhase::Flying, 400, 1));
+        // Settled props are always catchable/edible; Ready/Grabbed/Carried are never auto-caught
+        assert!(compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Settled, 100, 0));
+        assert!(!compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Ready, 2000, 3));
+        assert!(!compute_prop_can_catch(DesktopPropMode::Toy, ToyPhase::Grabbed, 2000, 3));
+    }
+
+    #[test]
+    fn drag_release_velocity_caps_upward_ceiling_slam() {
+        let (vx, vy) = clamp_drag_release_velocity(2400.0, -1400.0, 1.5);
+        assert!((vx - 1575.0).abs() < 0.1);
+        assert!((vy - (-630.0)).abs() < 0.1);
     }
 }
 

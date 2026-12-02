@@ -13,16 +13,16 @@ use ai::AiBudgetGuard;
 use integrations::{IntegrationActionResult, IntegrationStatus};
 use models::{
     ActivePetSlot, ActiveWindowInfo, AiProvider, AppConfig, BindingRule, ChatMessage, ChatResponse,
-    DesktopToyEvent, OverlayDragEndedEvent, OverlayHitRect, PetCareState, PetManifest,
-    PetRuntimeStatus, PetState, PetSummary, RuleAction, RuleMatch, RunningAppInfo, SnackKind,
-    ToyKind, ToyPhase, WebhookEventPayload,
+    DesktopPropMode, DesktopToyEvent, OverlayDragEndedEvent, OverlayDragMotionEvent,
+    OverlayHitRect, PetCareState, PetManifest, PetRuntimeStatus, PetState, PetSummary, RuleAction,
+    RuleMatch, RunningAppInfo, SnackKind, ToyKind, ToyPhase, WebhookEventPayload,
 };
 use os::OsPlatformAdapter;
 use sanity::SanityTracker;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -34,13 +34,14 @@ use tokio::sync::mpsc;
 use webhook::{HookPresets, WebhookServerState};
 
 const MAX_ACTIVE_PETS: usize = 6;
-const TOY_WINDOW_LOGICAL_SIZE: f64 = 72.0;
+const TOY_WINDOW_LOGICAL_SIZE: f64 = 84.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct OverlayHitRegion {
     pub rects: Vec<OverlayHitRect>,
     pub force_interactive: bool,
     pub last_ignore: Option<bool>,
+    pub outside_ticks: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -63,18 +64,22 @@ pub struct ActiveOverlayDrag {
     pub sprite_right_logical: f64,
     pub sprite_top_logical: f64,
     pub sprite_bottom_logical: f64,
+    pub motion_tick: u8,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveDesktopToy {
     pub owner_instance_id: String,
+    pub mode: DesktopPropMode,
     pub toy_kind: ToyKind,
+    pub snack_kind: Option<SnackKind>,
     pub phase: ToyPhase,
     pub x: f64,
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
     pub rotation: f64,
+    pub bounces: u32,
     pub home_x: f64,
     pub min_x: f64,
     pub max_x: f64,
@@ -83,15 +88,23 @@ pub struct ActiveDesktopToy {
     pub dpr: f64,
     pub spawned_at: Instant,
     pub last_tick_at: Instant,
+    pub ready_until: Option<Instant>,
+    pub grab_start_x: f64,
+    pub grab_start_y: f64,
+    pub grab_moved: bool,
+    pub toy_last_ignore: Option<bool>,
     pub emit_counter: u8,
 }
 
 impl ActiveDesktopToy {
     fn to_event(&self, active: bool) -> DesktopToyEvent {
+        let elapsed_ms = self.spawned_at.elapsed().as_millis() as u64;
         DesktopToyEvent {
             active,
             owner_instance_id: self.owner_instance_id.clone(),
+            mode: self.mode,
             toy_kind: self.toy_kind,
+            snack_kind: self.snack_kind,
             phase: self.phase,
             x: self.x,
             y: self.y,
@@ -99,6 +112,14 @@ impl ActiveDesktopToy {
             home_x: self.home_x,
             dpr: self.dpr,
             rotation: self.rotation,
+            bounces: self.bounces,
+            can_catch: models::compute_prop_can_catch(
+                self.mode,
+                self.phase,
+                elapsed_ms,
+                self.bounces,
+            ),
+            interactive: matches!(self.phase, ToyPhase::Ready | ToyPhase::Grabbed),
         }
     }
 }
@@ -110,6 +131,7 @@ pub struct RuntimeMemory {
     pub last_event_text: Option<String>,
     pub status: PetRuntimeStatus,
     pub instance_statuses: HashMap<String, PetRuntimeStatus>,
+    pub reaction_until: HashMap<String, Instant>,
     pub sanity: SanityTracker,
     pub ai_guard: AiBudgetGuard,
     pub last_hungry_nudge_unix: u64,
@@ -139,6 +161,7 @@ impl Default for RuntimeMemory {
             last_event_text: None,
             status: default_status_for("primary"),
             instance_statuses: map,
+            reaction_until: HashMap::new(),
             sanity: SanityTracker::new(),
             ai_guard: AiBudgetGuard::new(),
             last_hungry_nudge_unix: 0,
@@ -250,6 +273,7 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
             .always_on_top(true)
             .skip_taskbar(true)
             .shadow(false)
+            .focused(false)
             .visible(true);
 
         if let Ok(win) = builder.build() {
@@ -292,9 +316,9 @@ fn get_config(state: State<AppState>) -> AppConfig {
 }
 
 #[tauri::command]
-fn save_app_config(
+async fn save_app_config(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     // Clamp numeric settings and sanitize dynamic window instance IDs
@@ -844,23 +868,41 @@ fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option
     if let Ok(mut map) = state.overlay_hit_regions.write() {
         if let Some(entry) = map.get_mut(&drag.instance_id) {
             entry.force_interactive = false;
+            entry.outside_ticks = 0;
         }
     }
 
+    // Read actual OS window position on release so physics never drifts from OS clamping
+    let (final_x, final_y) = app
+        .get_webview_window(&drag.label)
+        .and_then(|w| w.outer_position().ok())
+        .map(|p| (p.x as f64, p.y as f64))
+        .unwrap_or((drag.last_x, drag.last_y));
+
     // If the user held the pet still before dropping, release with zero throw momentum
-    let stale_vel = drag.last_moved_at.elapsed() > std::time::Duration::from_millis(85);
+    let stale_vel = drag.last_moved_at.elapsed() > Duration::from_millis(85);
     let (vx, vy) = if !drag.moved || stale_vel {
         (0.0, 0.0)
     } else {
-        (drag.vx, drag.vy)
+        models::clamp_drag_release_velocity(drag.vx, drag.vy, drag.dpr)
     };
+
+    let _ = app.emit(
+        "overlay-drag-motion",
+        OverlayDragMotionEvent {
+            instance_id: drag.instance_id.clone(),
+            dragging: false,
+            tilt_deg: 0.0,
+            lifted_high: false,
+        },
+    );
 
     let _ = app.emit(
         "overlay-drag-ended",
         OverlayDragEndedEvent {
             instance_id: drag.instance_id,
-            x: drag.last_x,
-            y: drag.last_y,
+            x: final_x,
+            y: final_y,
             vx,
             vy,
             moved: drag.moved,
@@ -902,12 +944,30 @@ fn begin_overlay_drag(
     let win = app
         .get_webview_window(&label)
         .ok_or_else(|| format!("Overlay window '{label}' not found"))?;
-    let cursor = win
-        .cursor_position()
-        .map_err(|e| format!("Failed reading cursor position: {e}"))?;
     let pos = win
         .outer_position()
         .map_err(|e| format!("Failed reading window position: {e}"))?;
+
+    // Fast click guard: if the primary mouse button is already released by the time IPC arrives,
+    // immediately report a non-moved tap so the pet never gets stuck in drag mode.
+    if state.os_adapter.is_primary_mouse_button_down() == Some(false) {
+        let _ = app.emit(
+            "overlay-drag-ended",
+            OverlayDragEndedEvent {
+                instance_id,
+                x: pos.x as f64,
+                y: pos.y as f64,
+                vx: 0.0,
+                vy: 0.0,
+                moved: false,
+            },
+        );
+        return Ok(());
+    }
+
+    let cursor = win
+        .cursor_position()
+        .map_err(|e| format!("Failed reading cursor position: {e}"))?;
     let dpr = win.scale_factor().unwrap_or(1.0).max(0.5);
 
     let sprite_rect = state
@@ -921,6 +981,7 @@ fn begin_overlay_drag(
         let entry = map.entry(instance_id.clone()).or_default();
         entry.force_interactive = true;
         entry.last_ignore = Some(false);
+        entry.outside_ticks = 0;
     }
     let _ = win.set_ignore_cursor_events(false);
 
@@ -945,6 +1006,7 @@ fn begin_overlay_drag(
             sprite_right_logical: sprite_rect.x + sprite_rect.width,
             sprite_top_logical: sprite_rect.y,
             sprite_bottom_logical: sprite_rect.y + sprite_rect.height,
+            motion_tick: 0,
         });
     }
     Ok(())
@@ -955,12 +1017,14 @@ fn end_overlay_drag(app: AppHandle, state: State<AppState>, instance_id: String)
     finish_active_drag(&app, &state, Some(&instance_id));
 }
 
-fn emit_celebrate_status(
+fn emit_pet_reaction(
     app: &AppHandle,
     state: &AppState,
     instance_id: &str,
+    pet_state: PetState,
     bubble: String,
     chime_kind: Option<&str>,
+    hold_ms: u64,
 ) {
     let sound_enabled = state
         .config
@@ -972,19 +1036,43 @@ fn emit_celebrate_status(
             .instance_statuses
             .entry(instance_id.to_string())
             .or_insert_with(|| default_status_for(instance_id));
-        if entry.dnd_active {
-            return;
-        }
-        entry.state = PetState::Celebrate;
+        let quiet = entry.dnd_active;
+        entry.state = pet_state;
         entry.bubble_text = Some(bubble);
-        entry.play_chime = sound_enabled && chime_kind.is_some();
-        entry.chime_kind = chime_kind.map(|s| s.to_string());
+        entry.play_chime = !quiet && sound_enabled && chime_kind.is_some();
+        entry.chime_kind = if !quiet {
+            chime_kind.map(|s| s.to_string())
+        } else {
+            None
+        };
         let snapshot = entry.clone();
         if instance_id == "primary" {
             rt.status = snapshot.clone();
         }
+        rt.reaction_until.insert(
+            instance_id.to_string(),
+            Instant::now() + Duration::from_millis(hold_ms),
+        );
         emit_status(app, &snapshot);
     }
+}
+
+fn emit_celebrate_status(
+    app: &AppHandle,
+    state: &AppState,
+    instance_id: &str,
+    bubble: String,
+    chime_kind: Option<&str>,
+) {
+    emit_pet_reaction(
+        app,
+        state,
+        instance_id,
+        PetState::Celebrate,
+        bubble,
+        chime_kind,
+        4200,
+    );
 }
 
 #[tauri::command]
@@ -1030,13 +1118,13 @@ fn pat_pet(
         (snap, cfg.clone())
     };
     let _ = app.emit("config-updated", &updated_cfg);
-    emit_celebrate_status(
-        &app,
-        &state,
-        &instance_id,
-        "Purr... keep shipping, you got this!".to_string(),
-        None,
-    );
+    let quips = [
+        "Purr... keep shipping, you got this!",
+        "Hehe, good vibes! One commit at a time!",
+        "Headpats received! +100% coding sanity!",
+    ];
+    let pick = quips[(now as usize) % quips.len()];
+    emit_celebrate_status(&app, &state, &instance_id, pick.to_string(), None);
     Ok(care_snapshot)
 }
 
@@ -1049,12 +1137,42 @@ fn get_desktop_toy_state(state: State<AppState>) -> Option<DesktopToyEvent> {
         .and_then(|guard| guard.as_ref().map(|t| t.to_event(true)))
 }
 
-#[tauri::command]
-fn throw_desktop_toy(
-    app: AppHandle,
-    state: State<AppState>,
+fn ensure_toy_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window("toy") {
+        return Ok(existing);
+    }
+    WebviewWindowBuilder::new(app, "toy", WebviewUrl::App("index.html#/toy".into()))
+        .title("VibePet Toy")
+        .inner_size(TOY_WINDOW_LOGICAL_SIZE, TOY_WINDOW_LOGICAL_SIZE)
+        .resizable(false)
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("Failed creating desktop toy window: {e}"))
+}
+
+fn pseudo_jitter() -> (f64, f64) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(42);
+    let jx = ((nanos % 100) as f64) / 100.0;
+    let jy = (((nanos / 100) % 100) as f64) / 100.0;
+    (jx, jy)
+}
+
+fn spawn_desktop_prop(
+    app: &AppHandle,
+    state: &AppState,
     instance_id: String,
+    mode: DesktopPropMode,
     toy_kind: ToyKind,
+    snack_kind: Option<SnackKind>,
 ) -> Result<DesktopToyEvent, String> {
     let pet_label = window_label_for_slot(&instance_id);
     let pet_win = app
@@ -1073,46 +1191,35 @@ fn throw_desktop_toy(
         .ok_or_else(|| "Unable to determine active monitor".to_string())?;
 
     let toy_half = (TOY_WINDOW_LOGICAL_SIZE * 0.5) * dpr;
-    let min_x = wa.position.x as f64 + toy_half + 8.0 * dpr;
-    let max_x = (wa.position.x + wa.size.width as i32) as f64 - toy_half - 8.0 * dpr;
+    let min_x = wa.position.x as f64 + toy_half + 10.0 * dpr;
+    let max_x = (wa.position.x + wa.size.width as i32) as f64 - toy_half - 10.0 * dpr;
     let min_y = wa.position.y as f64 + toy_half;
-    let floor_y = (wa.position.y + wa.size.height as i32) as f64 - toy_half + 8.0 * dpr;
+    let floor_y = (wa.position.y + wa.size.height as i32) as f64 - toy_half + 12.0 * dpr;
 
     let mid_x = wa.position.x as f64 + wa.size.width as f64 * 0.5;
     let dir = if pet_center_x >= mid_x { -1.0 } else { 1.0 };
+    let (jitter_x, jitter_y) = pseudo_jitter();
 
-    // Deterministic-free lively throw variation from subsec nanos
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(42);
-    let jitter_x = ((nanos % 100) as f64) / 100.0;
-    let jitter_y = (((nanos / 100) % 100) as f64) / 100.0;
-
-    let vx = dir * (500.0 + jitter_x * 240.0) * dpr;
-    let vy = -(590.0 + jitter_y * 170.0) * dpr;
-
-    let start_x = pet_center_x.clamp(min_x, max_x);
-    let start_y = (pet_center_y - 24.0 * dpr).clamp(min_y, floor_y);
-
-    // Create or reuse dedicated lightweight transparent click-through "toy" window
-    let toy_win = if let Some(existing) = app.get_webview_window("toy") {
-        existing
-    } else {
-        WebviewWindowBuilder::new(&app, "toy", WebviewUrl::App("index.html#/toy".into()))
-            .title("VibePet Toy")
-            .inner_size(TOY_WINDOW_LOGICAL_SIZE, TOY_WINDOW_LOGICAL_SIZE)
-            .resizable(false)
-            .transparent(true)
-            .decorations(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .shadow(false)
-            .visible(false)
-            .build()
-            .map_err(|e| format!("Failed creating desktop toy window: {e}"))?
+    let (vx, vy, start_offset_x, start_offset_y) = match mode {
+        DesktopPropMode::Toy => (
+            dir * (580.0 + jitter_x * 260.0) * dpr,
+            -(700.0 + jitter_y * 180.0) * dpr,
+            dir * 28.0 * dpr,
+            46.0 * dpr,
+        ),
+        DesktopPropMode::Food => (
+            dir * (225.0 + jitter_x * 80.0) * dpr,
+            -(430.0 + jitter_y * 70.0) * dpr,
+            dir * 24.0 * dpr,
+            48.0 * dpr,
+        ),
     };
 
+    let start_x = (pet_center_x + start_offset_x).clamp(min_x, max_x);
+    let start_y = (pet_center_y - start_offset_y).clamp(min_y, floor_y);
+
+    // Pre-warmed transparent "toy" window shows immediately with 0ms WebView2 boot latency
+    let toy_win = ensure_toy_window(app)?;
     let _ = toy_win.set_ignore_cursor_events(true);
     let _ = toy_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
         (start_x - toy_half).round() as i32,
@@ -1123,13 +1230,16 @@ fn throw_desktop_toy(
     let now = Instant::now();
     let toy = ActiveDesktopToy {
         owner_instance_id: instance_id,
+        mode,
         toy_kind,
+        snack_kind,
         phase: ToyPhase::Flying,
         x: start_x,
         y: start_y,
         vx,
         vy,
         rotation: 0.0,
+        bounces: 0,
         home_x: pet_pos.x as f64,
         min_x,
         max_x,
@@ -1138,6 +1248,11 @@ fn throw_desktop_toy(
         dpr,
         spawned_at: now,
         last_tick_at: now,
+        ready_until: None,
+        grab_start_x: start_x,
+        grab_start_y: start_y,
+        grab_moved: false,
+        toy_last_ignore: Some(true),
         emit_counter: 0,
     };
     let ev = toy.to_event(true);
@@ -1151,10 +1266,80 @@ fn throw_desktop_toy(
 }
 
 #[tauri::command]
+async fn throw_desktop_toy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+    toy_kind: ToyKind,
+) -> Result<DesktopToyEvent, String> {
+    let ev = spawn_desktop_prop(
+        &app,
+        &state,
+        instance_id.clone(),
+        DesktopPropMode::Toy,
+        toy_kind,
+        None,
+    )?;
+    emit_pet_reaction(
+        &app,
+        &state,
+        &instance_id,
+        PetState::Walk,
+        "Ooh! I'll get it!".to_string(),
+        None,
+        2200,
+    );
+    Ok(ev)
+}
+
+#[tauri::command]
+async fn drop_pet_food(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+    snack: SnackKind,
+) -> Result<DesktopToyEvent, String> {
+    let ev = spawn_desktop_prop(
+        &app,
+        &state,
+        instance_id.clone(),
+        DesktopPropMode::Food,
+        ToyKind::Yarn,
+        Some(snack),
+    )?;
+    let smell = match snack {
+        SnackKind::Fish => "Ooh! Fresh tuna! Coming!",
+        SnackKind::Ramen => "Smells like hot ramen!",
+        SnackKind::Donut => "Ooh! Glazed donut!",
+        SnackKind::Matcha => "Iced matcha time!",
+    };
+    emit_pet_reaction(
+        &app,
+        &state,
+        &instance_id,
+        PetState::Walk,
+        smell.to_string(),
+        None,
+        2500,
+    );
+    Ok(ev)
+}
+
+#[tauri::command]
 fn catch_desktop_toy(app: AppHandle, state: State<AppState>, instance_id: String) {
     let ev = if let Ok(mut guard) = state.desktop_toy.lock() {
         if let Some(toy) = guard.as_mut() {
-            if toy.owner_instance_id == instance_id {
+            let elapsed_ms = toy.spawned_at.elapsed().as_millis() as u64;
+            let allowed = models::compute_prop_can_catch(
+                toy.mode,
+                toy.phase,
+                elapsed_ms,
+                toy.bounces,
+            );
+            if toy.owner_instance_id == instance_id
+                && toy.mode == DesktopPropMode::Toy
+                && allowed
+            {
                 toy.phase = ToyPhase::Carried;
                 toy.vx = 0.0;
                 toy.vy = 0.0;
@@ -1174,7 +1359,33 @@ fn catch_desktop_toy(app: AppHandle, state: State<AppState>, instance_id: String
 }
 
 #[tauri::command]
-fn complete_toy_fetch(
+fn start_eating_food(app: AppHandle, state: State<AppState>, instance_id: String) {
+    let ev = if let Ok(mut guard) = state.desktop_toy.lock() {
+        if let Some(toy) = guard.as_mut() {
+            if toy.owner_instance_id == instance_id
+                && toy.mode == DesktopPropMode::Food
+                && matches!(toy.phase, ToyPhase::Flying | ToyPhase::Settled)
+            {
+                toy.phase = ToyPhase::Eating;
+                toy.vx = 0.0;
+                toy.vy = 0.0;
+                Some(toy.to_event(true))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(payload) = ev {
+        let _ = app.emit("toy-state", &payload);
+    }
+}
+
+#[tauri::command]
+fn complete_food_eat(
     app: AppHandle,
     state: State<AppState>,
     instance_id: String,
@@ -1185,10 +1396,83 @@ fn complete_toy_fetch(
         .ok()
         .and_then(|mut guard| guard.take());
     if let Some(toy_win) = app.get_webview_window("toy") {
+        let _ = toy_win.set_ignore_cursor_events(true);
         let _ = toy_win.hide();
     }
+    let snack = taken
+        .as_ref()
+        .and_then(|t| t.snack_kind)
+        .unwrap_or(SnackKind::Fish);
     if let Some(t) = taken {
         let _ = app.emit("toy-state", t.to_event(false));
+    }
+
+    let now = models::now_unix_secs();
+    let (care_snapshot, reaction, updated_cfg) = {
+        let mut cfg = state
+            .config
+            .write()
+            .map_err(|_| "Config lock poisoned".to_string())?;
+        let care = cfg.pet_care.entry(instance_id.clone()).or_default();
+        let reaction = care.feed(snack, now);
+        let snap = care.clone();
+        config::save_config(&state.data_dir, &cfg)?;
+        (snap, reaction, cfg.clone())
+    };
+    let _ = app.emit("config-updated", &updated_cfg);
+    emit_celebrate_status(&app, &state, &instance_id, reaction.to_string(), Some("done"));
+    Ok(care_snapshot)
+}
+
+#[tauri::command]
+fn complete_toy_fetch(
+    app: AppHandle,
+    state: State<AppState>,
+    instance_id: String,
+) -> Result<PetCareState, String> {
+    // Drop the toy right beside the pet in interactive `Ready` mode for 7 seconds so the user
+    // can immediately click-throw or grab-and-fling it again without reopening any menu!
+    let ready_event = if let Ok(mut guard) = state.desktop_toy.lock() {
+        if let Some(toy) = guard.as_mut() {
+            let pet_label = window_label_for_slot(&instance_id);
+            if let Some(pet_win) = app.get_webview_window(&pet_label) {
+                if let Ok(pet_pos) = pet_win.outer_position() {
+                    let drop_side = if pet_pos.x as f64 > (toy.min_x + toy.max_x) * 0.5 {
+                        -64.0 * toy.dpr
+                    } else {
+                        64.0 * toy.dpr
+                    };
+                    let drop_x = (pet_pos.x as f64 + 160.0 * toy.dpr + drop_side)
+                        .clamp(toy.min_x, toy.max_x);
+                    toy.x = drop_x;
+                    toy.y = toy.floor_y;
+                    toy.home_x = pet_pos.x as f64;
+                }
+            }
+            toy.phase = ToyPhase::Ready;
+            toy.vx = 0.0;
+            toy.vy = 0.0;
+            toy.bounces = 0;
+            toy.ready_until = Some(Instant::now() + Duration::from_secs(7));
+            let toy_half = (TOY_WINDOW_LOGICAL_SIZE * 0.5) * toy.dpr;
+            if let Some(toy_win) = app.get_webview_window("toy") {
+                let _ = toy_win.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(
+                        (toy.x - toy_half).round() as i32,
+                        (toy.y - toy_half).round() as i32,
+                    ),
+                ));
+            }
+            Some(toy.to_event(true))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ev) = ready_event {
+        let _ = app.emit("toy-state", ev);
     }
 
     let now = models::now_unix_secs();
@@ -1208,10 +1492,115 @@ fn complete_toy_fetch(
         &app,
         &state,
         &instance_id,
-        "Caught it! Best fetch ever — throw again!".to_string(),
+        "Caught it! Grab & fling it again!".to_string(),
         Some("done"),
     );
     Ok(care_snapshot)
+}
+
+fn finish_toy_grab(app: &AppHandle, state: &AppState) {
+    let launched = if let Ok(mut guard) = state.desktop_toy.lock() {
+        if let Some(toy) = guard.as_mut() {
+            if toy.phase != ToyPhase::Grabbed {
+                None
+            } else {
+                let pet_label = window_label_for_slot(&toy.owner_instance_id);
+                if let Some(pet_win) = app.get_webview_window(&pet_label) {
+                    if let Ok(pet_pos) = pet_win.outer_position() {
+                        toy.home_x = pet_pos.x as f64;
+                    }
+                }
+                let speed = toy.vx.hypot(toy.vy);
+                if toy.grab_moved && speed > 150.0 * toy.dpr {
+                    // Launch with the user's exact fling momentum (with gentle arc lift if thrown flat)
+                    let max_v = 1350.0 * toy.dpr;
+                    toy.vx = toy.vx.clamp(-max_v, max_v);
+                    toy.vy = toy.vy.min(-260.0 * toy.dpr).clamp(-1050.0 * toy.dpr, -260.0 * toy.dpr);
+                } else {
+                    // Simple click on the ready toy -> lively automatic throw across the desktop!
+                    let mid_x = (toy.min_x + toy.max_x) * 0.5;
+                    let dir = if toy.x >= mid_x { -1.0 } else { 1.0 };
+                    let (jx, jy) = pseudo_jitter();
+                    toy.vx = dir * (600.0 + jx * 240.0) * toy.dpr;
+                    toy.vy = -(720.0 + jy * 160.0) * toy.dpr;
+                }
+                toy.phase = ToyPhase::Flying;
+                toy.bounces = 0;
+                toy.spawned_at = Instant::now();
+                toy.last_tick_at = Instant::now();
+                toy.ready_until = None;
+                toy.grab_moved = false;
+                toy.toy_last_ignore = Some(true);
+                if let Some(toy_win) = app.get_webview_window("toy") {
+                    let _ = toy_win.set_ignore_cursor_events(true);
+                }
+                Some((toy.owner_instance_id.clone(), toy.to_event(true)))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((owner_id, ev)) = launched {
+        let _ = app.emit("toy-state", &ev);
+        emit_pet_reaction(
+            app,
+            state,
+            &owner_id,
+            PetState::Walk,
+            "Wheee! On my way!".to_string(),
+            None,
+            1800,
+        );
+    }
+}
+
+#[tauri::command]
+fn grab_desktop_toy(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    let Some(toy_win) = app.get_webview_window("toy") else {
+        return Ok(());
+    };
+    let cursor = toy_win
+        .cursor_position()
+        .map_err(|e| format!("Failed reading toy cursor: {e}"))?;
+
+    let fast_click_launch = {
+        let mut guard = state
+            .desktop_toy
+            .lock()
+            .map_err(|_| "Toy lock poisoned".to_string())?;
+        if let Some(toy) = guard.as_mut() {
+            if toy.mode != DesktopPropMode::Toy {
+                return Ok(());
+            }
+            toy.phase = ToyPhase::Grabbed;
+            toy.vx = 0.0;
+            toy.vy = 0.0;
+            toy.ready_until = None;
+            toy.grab_start_x = cursor.x;
+            toy.grab_start_y = cursor.y;
+            toy.grab_moved = false;
+            toy.last_tick_at = Instant::now();
+            toy.toy_last_ignore = Some(false);
+            let _ = toy_win.set_ignore_cursor_events(false);
+            let _ = app.emit("toy-state", toy.to_event(true));
+            state.os_adapter.is_primary_mouse_button_down() == Some(false)
+        } else {
+            false
+        }
+    };
+
+    if fast_click_launch {
+        finish_toy_grab(&app, &state);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn release_desktop_toy(app: AppHandle, state: State<AppState>) {
+    finish_toy_grab(&app, &state);
 }
 
 #[tauri::command]
@@ -1257,7 +1646,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         let _ = config::save_config(&state.data_dir, &cfg);
                         let updated = cfg.clone();
                         drop(cfg);
-                        sync_pet_windows(app, &updated);
+                        let app_clone = app.clone();
+                        let updated_clone = updated.clone();
+                        tauri::async_runtime::spawn(async move {
+                            sync_pet_windows(&app_clone, &updated_clone);
+                        });
                         let _ = app.emit("config-updated", &updated);
                     }
                 }
@@ -1340,6 +1733,10 @@ fn spawn_background_loops(
                         continue;
                     }
                     let matched_slot = rules::slot_matches_window(&slot.bound_source, &info);
+                    let reaction_active = rt
+                        .reaction_until
+                        .get(&slot.instance_id)
+                        .is_some_and(|until| Instant::now() < *until);
                     let entry = rt
                         .instance_statuses
                         .entry(slot.instance_id.clone())
@@ -1353,6 +1750,8 @@ fn spawn_background_loops(
                     if dnd {
                         entry.state = PetState::Sleep;
                         entry.bubble_text = None;
+                    } else if reaction_active {
+                        // Preserve ongoing feed/pat/fetch celebration or chase bubble while updating active_app
                     } else if matched_slot {
                         entry.state = eval.state;
                         entry.bubble_text = eval.bubble_text.clone();
@@ -1546,12 +1945,13 @@ fn spawn_background_loops(
     });
 
     // 4. Unified 60Hz Overlay Interaction Loop:
-    //    (a) Smooth hardware cursor-driven pet drag (zero Windows Aero Snap / high-lift ceiling glitch)
-    //    (b) Desktop throw-and-fetch toy parabolic physics & carried-in-mouth tracking
-    //    (c) Pixel-accurate click-through hit-testing (~32ms cadence)
+    //    (a) Smooth hardware cursor-driven pet drag + live dangling tilt events
+    //    (b) Desktop toy/food parabolic physics, bounce counting, grab-and-fling, and Ready hit-testing
+    //    (c) Pixel-accurate click-through hit-testing with leave hysteresis (~32ms cadence)
+    //    (d) Automatic reaction expiry so Celebrate naturally transitions back to Coding/Idle
     let app_hit = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
+        let mut interval = tokio::time::interval(Duration::from_millis(16));
         let mut tick_count: u64 = 0;
         loop {
             interval.tick().await;
@@ -1563,6 +1963,7 @@ fn spawn_background_loops(
             // (a) Active Smooth Cursor Drag
             let mut dragged_label: Option<String> = None;
             let mut release_drag = false;
+            let mut drag_motion_emit: Option<OverlayDragMotionEvent> = None;
             if let Ok(mut guard) = state.active_drag.lock() {
                 if let Some(drag) = guard.as_mut() {
                     dragged_label = Some(drag.label.clone());
@@ -1580,16 +1981,23 @@ fn spawn_background_loops(
                             if !drag.moved {
                                 let dist = (cursor.x - drag.start_cursor_x)
                                     .hypot(cursor.y - drag.start_cursor_y);
-                                if dist > 4.0 * drag.dpr {
+                                if dist > 5.0 * drag.dpr {
                                     drag.moved = true;
+                                    drag_motion_emit = Some(OverlayDragMotionEvent {
+                                        instance_id: drag.instance_id.clone(),
+                                        dragging: true,
+                                        tilt_deg: 0.0,
+                                        lifted_high: false,
+                                    });
                                 }
                             }
 
                             if drag.moved {
                                 let mut target_x = cursor.x - drag.offset_x;
                                 let mut target_y = cursor.y - drag.offset_y;
+                                let mut lifted_high = false;
 
-                                // Clamp sprite cleanly inside the active monitor under cursor (allowing negative window Y so sprite reaches y=0!)
+                                // Clamp sprite cleanly inside active monitor under cursor (allowing negative window Y so sprite reaches y=0!)
                                 if let Some((wa, dpr)) =
                                     monitor_work_area_for_point(&win, cursor.x, cursor.y)
                                 {
@@ -1605,12 +2013,13 @@ fn spawn_background_loops(
                                         + 8.0 * dpr;
                                     target_x = target_x.clamp(min_x, max_x.max(min_x));
                                     target_y = target_y.clamp(min_y, max_y.max(min_y));
+                                    lifted_high = target_y < max_y - 220.0 * dpr;
                                 }
 
                                 let dx = target_x - drag.last_x;
                                 let dy = target_y - drag.last_y;
                                 if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                                    let max_vel = 1250.0 * drag.dpr;
+                                    let max_vel = 1150.0 * drag.dpr;
                                     let inst_vx = (dx / dt).clamp(-max_vel, max_vel);
                                     let inst_vy = (dy / dt).clamp(-max_vel, max_vel);
                                     drag.vx = drag.vx * 0.55 + inst_vx * 0.45;
@@ -1624,6 +2033,20 @@ fn spawn_background_loops(
                                             target_y.round() as i32,
                                         ),
                                     ));
+                                } else {
+                                    drag.vx *= 0.72;
+                                    drag.vy *= 0.72;
+                                }
+
+                                drag.motion_tick = drag.motion_tick.wrapping_add(1);
+                                if drag.motion_tick.is_multiple_of(2) {
+                                    let tilt_deg = (-(drag.vx / drag.dpr) / 48.0).clamp(-16.0, 16.0);
+                                    drag_motion_emit = Some(OverlayDragMotionEvent {
+                                        instance_id: drag.instance_id.clone(),
+                                        dragging: true,
+                                        tilt_deg,
+                                        lifted_high,
+                                    });
                                 }
                             }
                         }
@@ -1632,16 +2055,26 @@ fn spawn_background_loops(
                     }
                 }
             }
+            if let Some(motion) = drag_motion_emit {
+                let _ = app_hit.emit("overlay-drag-motion", motion);
+            }
             if release_drag {
                 finish_active_drag(&app_hit, &state, None);
             }
 
-            // (b) Desktop Throw-and-Fetch Toy Physics (60Hz only while active)
+            // (b) Desktop Toy & Food Physics (60Hz only while active)
             let mut expired_toy: Option<DesktopToyEvent> = None;
             let mut toy_emit: Option<DesktopToyEvent> = None;
+            let mut release_grabbed_toy = false;
             if let Ok(mut guard) = state.desktop_toy.lock() {
                 if let Some(toy) = guard.as_mut() {
-                    if toy.spawned_at.elapsed() > std::time::Duration::from_secs(25) {
+                    let ready_expired = toy.phase == ToyPhase::Ready
+                        && toy.ready_until.is_some_and(|until| Instant::now() >= until);
+                    let overall_expired = toy.phase != ToyPhase::Ready
+                        && toy.phase != ToyPhase::Grabbed
+                        && toy.spawned_at.elapsed() > Duration::from_secs(25);
+
+                    if ready_expired || overall_expired {
                         expired_toy = Some(toy.to_event(false));
                         *guard = None;
                     } else {
@@ -1655,8 +2088,16 @@ fn spawn_background_loops(
 
                         match toy.phase {
                             ToyPhase::Flying | ToyPhase::Settled => {
+                                let gravity = match toy.mode {
+                                    DesktopPropMode::Toy => 1720.0,
+                                    DesktopPropMode::Food => 1650.0,
+                                };
+                                let restitution = match toy.mode {
+                                    DesktopPropMode::Toy => 0.62,
+                                    DesktopPropMode::Food => 0.40,
+                                };
                                 toy.vy =
-                                    (toy.vy + 1750.0 * toy.dpr * dt).min(1600.0 * toy.dpr);
+                                    (toy.vy + gravity * toy.dpr * dt).min(1600.0 * toy.dpr);
                                 toy.x += toy.vx * dt;
                                 toy.y += toy.vy * dt;
 
@@ -1677,20 +2118,37 @@ fn spawn_background_loops(
 
                                 if toy.y >= toy.floor_y {
                                     toy.y = toy.floor_y;
-                                    if toy.vy.abs() > 160.0 * toy.dpr {
-                                        toy.vy = -toy.vy.abs() * 0.58;
-                                        toy.vx *= 0.86;
+                                    if toy.vy.abs() > 140.0 * toy.dpr {
+                                        toy.bounces = toy.bounces.saturating_add(1);
+                                        toy.vy = -toy.vy.abs() * restitution;
+                                        toy.vx *= if toy.mode == DesktopPropMode::Food {
+                                            0.72
+                                        } else {
+                                            0.87
+                                        };
                                     } else {
+                                        if toy.bounces == 0 {
+                                            toy.bounces = 1;
+                                        }
                                         toy.vy = 0.0;
-                                        toy.vx *= 0.91;
-                                        if toy.vx.abs() < 14.0 * toy.dpr {
+                                        toy.vx *= if toy.mode == DesktopPropMode::Food {
+                                            0.82
+                                        } else {
+                                            0.91
+                                        };
+                                        if toy.vx.abs() < 16.0 * toy.dpr {
                                             toy.vx = 0.0;
                                             toy.phase = ToyPhase::Settled;
                                         }
                                     }
                                 }
 
-                                toy.rotation = (toy.rotation + (toy.vx / toy.dpr) * dt * 0.85)
+                                let spin_factor = if toy.mode == DesktopPropMode::Food {
+                                    0.35
+                                } else {
+                                    0.85
+                                };
+                                toy.rotation = (toy.rotation + (toy.vx / toy.dpr) * dt * spin_factor)
                                     .rem_euclid(360.0);
 
                                 if let Some(toy_win) = app_hit.get_webview_window("toy") {
@@ -1708,9 +2166,9 @@ fn spawn_background_loops(
                                     if let Ok(pet_pos) = pet_win.outer_position() {
                                         let facing_left = toy.home_x < pet_pos.x as f64;
                                         let mouth_x = if facing_left {
-                                            pet_pos.x as f64 + 126.0 * toy.dpr
+                                            pet_pos.x as f64 + 124.0 * toy.dpr
                                         } else {
-                                            pet_pos.x as f64 + 194.0 * toy.dpr
+                                            pet_pos.x as f64 + 196.0 * toy.dpr
                                         };
                                         let mouth_y = pet_pos.y as f64 + 278.0 * toy.dpr;
                                         toy.x = mouth_x;
@@ -1728,6 +2186,63 @@ fn spawn_background_loops(
                                     }
                                 }
                             }
+                            ToyPhase::Eating => {
+                                // Keep food resting neatly on the floor while pet munches it
+                                if let Some(toy_win) = app_hit.get_webview_window("toy") {
+                                    let _ = toy_win.set_position(tauri::Position::Physical(
+                                        tauri::PhysicalPosition::new(
+                                            (toy.x - toy_half).round() as i32,
+                                            (toy.y - toy_half).round() as i32,
+                                        ),
+                                    ));
+                                }
+                            }
+                            ToyPhase::Ready => {
+                                // Only make the toy window interactive when cursor is right on the toy sprite!
+                                if let Some(toy_win) = app_hit.get_webview_window("toy") {
+                                    if let Ok(cursor) = toy_win.cursor_position() {
+                                        let dist = (cursor.x - toy.x).hypot(cursor.y - toy.y);
+                                        let want_ignore = dist > 34.0 * toy.dpr;
+                                        if toy.toy_last_ignore != Some(want_ignore)
+                                            && toy_win.set_ignore_cursor_events(want_ignore).is_ok()
+                                        {
+                                            toy.toy_last_ignore = Some(want_ignore);
+                                        }
+                                    }
+                                }
+                            }
+                            ToyPhase::Grabbed => {
+                                if state.os_adapter.is_primary_mouse_button_down() == Some(false) {
+                                    release_grabbed_toy = true;
+                                } else if let Some(toy_win) = app_hit.get_webview_window("toy") {
+                                    if let Ok(cursor) = toy_win.cursor_position() {
+                                        if !toy.grab_moved {
+                                            let d = (cursor.x - toy.grab_start_x)
+                                                .hypot(cursor.y - toy.grab_start_y);
+                                            if d > 6.0 * toy.dpr {
+                                                toy.grab_moved = true;
+                                            }
+                                        }
+                                        let nx = cursor.x.clamp(toy.min_x, toy.max_x);
+                                        let ny = cursor.y.clamp(toy.min_y, toy.floor_y);
+                                        let dx = nx - toy.x;
+                                        let dy = ny - toy.y;
+                                        let max_v = 1400.0 * toy.dpr;
+                                        let inst_vx = (dx / dt).clamp(-max_v, max_v);
+                                        let inst_vy = (dy / dt).clamp(-max_v, max_v);
+                                        toy.vx = toy.vx * 0.45 + inst_vx * 0.55;
+                                        toy.vy = toy.vy * 0.45 + inst_vy * 0.55;
+                                        toy.x = nx;
+                                        toy.y = ny;
+                                        let _ = toy_win.set_position(tauri::Position::Physical(
+                                            tauri::PhysicalPosition::new(
+                                                (toy.x - toy_half).round() as i32,
+                                                (toy.y - toy_half).round() as i32,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
                         }
 
                         toy.emit_counter = toy.emit_counter.wrapping_add(1);
@@ -1737,8 +2252,11 @@ fn spawn_background_loops(
                     }
                 }
             }
-            if let Some(exp) = expired_toy {
+            if release_grabbed_toy {
+                finish_toy_grab(&app_hit, &state);
+            } else if let Some(exp) = expired_toy {
                 if let Some(toy_win) = app_hit.get_webview_window("toy") {
+                    let _ = toy_win.set_ignore_cursor_events(true);
                     let _ = toy_win.hide();
                 }
                 let _ = app_hit.emit("toy-state", exp);
@@ -1746,7 +2264,46 @@ fn spawn_background_loops(
                 let _ = app_hit.emit("toy-state", ev);
             }
 
-            // (c) Pixel-Accurate Click-Through Hit-Testing (~32ms cadence)
+            // (d) Reaction expiry check (~500ms cadence): return finished Celebrate/Walk reactions to Coding/Idle
+            if tick_count.is_multiple_of(30) {
+                let mut expired_updates: Vec<PetRuntimeStatus> = Vec::new();
+                if let Ok(mut rt) = state.runtime.lock() {
+                    let now = Instant::now();
+                    let expired_ids: Vec<String> = rt
+                        .reaction_until
+                        .iter()
+                        .filter(|(_, until)| now >= **until)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let fallback_state = if rt.is_coding_app {
+                        PetState::Coding
+                    } else {
+                        PetState::Idle
+                    };
+                    for id in expired_ids {
+                        rt.reaction_until.remove(&id);
+                        if let Some(entry) = rt.instance_statuses.get_mut(&id) {
+                            if !entry.dnd_active
+                                && matches!(entry.state, PetState::Celebrate | PetState::Walk)
+                            {
+                                entry.state = fallback_state;
+                                entry.play_chime = false;
+                                entry.chime_kind = None;
+                                let snap = entry.clone();
+                                if id == "primary" {
+                                    rt.status = snap.clone();
+                                }
+                                expired_updates.push(snap);
+                            }
+                        }
+                    }
+                }
+                for snap in expired_updates {
+                    emit_status(&app_hit, &snap);
+                }
+            }
+
+            // (c) Pixel-Accurate Click-Through Hit-Testing (~32ms cadence with leave hysteresis)
             if !tick_count.is_multiple_of(2) {
                 continue;
             }
@@ -1767,16 +2324,16 @@ fn spawn_background_loops(
                     label.strip_prefix("overlay-").unwrap_or("primary")
                 };
 
-                let (rects, force_interactive, prev_ignore) = state
+                let (rects, force_interactive, prev_ignore, outside_ticks) = state
                     .overlay_hit_regions
                     .read()
                     .ok()
                     .and_then(|map| map.get(instance_id).cloned())
-                    .map(|r| (r.rects, r.force_interactive, r.last_ignore))
+                    .map(|r| (r.rects, r.force_interactive, r.last_ignore, r.outside_ticks))
                     .unwrap_or_default();
 
-                let want_ignore = if force_interactive {
-                    false
+                let raw_inside = if force_interactive {
+                    true
                 } else {
                     let Ok(cursor) = win.cursor_position() else {
                         continue;
@@ -1788,20 +2345,41 @@ fn spawn_background_loops(
                     let lx = (cursor.x - pos.x as f64) / dpr;
                     let ly = (cursor.y - pos.y as f64) / dpr;
 
-                    let inside = if rects.is_empty() {
-                        models::point_in_hit_rects(lx, ly, &[models::default_sprite_hit_rect()], 4.0)
+                    // Generous 10px pad around visible interactive elements so moving into snack tray never flickers
+                    if rects.is_empty() {
+                        models::point_in_hit_rects(lx, ly, &[models::default_sprite_hit_rect()], 8.0)
                     } else {
-                        models::point_in_hit_rects(lx, ly, &rects, 4.0)
-                    };
-                    !inside
+                        models::point_in_hit_rects(lx, ly, &rects, 10.0)
+                    }
+                };
+
+                // Entering is instant (0ms); leaving waits 3 ticks (~96ms) so dynamic menu/tray mount never causes flicker
+                let want_ignore = if raw_inside {
+                    if outside_ticks > 0 {
+                        if let Ok(mut map) = state.overlay_hit_regions.write() {
+                            map.entry(instance_id.to_string()).or_default().outside_ticks = 0;
+                        }
+                    }
+                    false
+                } else if prev_ignore == Some(false) && outside_ticks < 3 {
+                    if let Ok(mut map) = state.overlay_hit_regions.write() {
+                        let e = map.entry(instance_id.to_string()).or_default();
+                        e.outside_ticks = e.outside_ticks.saturating_add(1);
+                    }
+                    false
+                } else {
+                    true
                 };
 
                 if prev_ignore != Some(want_ignore)
                     && win.set_ignore_cursor_events(want_ignore).is_ok()
                 {
                     if let Ok(mut map) = state.overlay_hit_regions.write() {
-                        map.entry(instance_id.to_string()).or_default().last_ignore =
-                            Some(want_ignore);
+                        let e = map.entry(instance_id.to_string()).or_default();
+                        e.last_ignore = Some(want_ignore);
+                        if !want_ignore {
+                            e.outside_ticks = 0;
+                        }
                     }
                     if prev_ignore == Some(false) && want_ignore {
                         let _ = app_hit.emit("overlay-pointer-left", instance_id);
@@ -1853,8 +2431,9 @@ pub fn run() {
                             let _ = overlay.set_ignore_cursor_events(false);
                             if let Some(state) = app.try_state::<AppState>() {
                                 if let Ok(mut map) = state.overlay_hit_regions.write() {
-                                    map.entry("primary".to_string()).or_default().last_ignore =
-                                        Some(false);
+                                    let e = map.entry("primary".to_string()).or_default();
+                                    e.last_ignore = Some(false);
+                                    e.outside_ticks = 0;
                                 }
                             }
                             let _ = overlay.set_focus();
@@ -1879,6 +2458,12 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 webhook::spawn_webhook_server(webhook_port, wh_state);
             });
+
+            // Pre-warmed transparent toy/food window starts hidden & click-through (zero WebView2 spawn delay!)
+            if let Some(toy_win) = handle.get_webview_window("toy") {
+                let _ = toy_win.set_ignore_cursor_events(true);
+                let _ = toy_win.hide();
+            }
 
             // Position primary overlay slightly above bottom-right taskbar so it lands smoothly with gravity
             if let Some(overlay) = handle.get_webview_window("overlay") {
@@ -1918,7 +2503,7 @@ pub fn run() {
 
             let handle_update = handle.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 if let Ok(info) = updater::check_latest_release().await {
                     if info.update_available {
                         let _ = handle_update.emit("update-available", &info);
@@ -1964,8 +2549,13 @@ pub fn run() {
             pat_pet,
             get_desktop_toy_state,
             throw_desktop_toy,
+            drop_pet_food,
             catch_desktop_toy,
+            start_eating_food,
+            complete_food_eat,
             complete_toy_fetch,
+            grab_desktop_toy,
+            release_desktop_toy,
             get_app_version,
             check_for_updates,
             install_app_update,
