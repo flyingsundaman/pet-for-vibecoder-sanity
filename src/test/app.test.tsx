@@ -13,8 +13,9 @@ import { HooksTab } from "../hub/HooksTab";
 import { HubApp } from "../hub/HubApp";
 import { PetStudioTab } from "../hub/PetStudioTab";
 import { OverlayApp } from "../overlay/OverlayApp";
+import { SpriteCanvas } from "../overlay/SpriteCanvas";
 import { ToyOverlay } from "../overlay/ToyOverlay";
-import type { AppConfig } from "../types";
+import type { AppConfig, PetManifest } from "../types";
 
 const MOCK_CONFIG: AppConfig = {
   onboardingCompleted: true,
@@ -569,3 +570,123 @@ describe("OverlayApp & ToyOverlay stability regressions", () => {
     releaseSpy.mockRestore();
   });
 });
+
+describe("WebView2 resource & GPU efficiency regressions", () => {
+  it("deduplicates unchanged SpriteCanvas frames and stops timers on single-shot animations", async () => {
+    const drawImage = vi.fn();
+    const clearRect = vi.fn();
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(
+        () =>
+          ({
+            clearRect,
+            drawImage,
+            imageSmoothingEnabled: true,
+          }) as unknown as CanvasRenderingContext2D,
+      );
+    const readAssetSpy = vi
+      .spyOn(api, "readPetAsset")
+      .mockResolvedValue("/builtin-pets/vibe-cat-default/idle.png");
+
+    const OriginalImage = globalThis.Image;
+    class InstantMockImage {
+      complete = true;
+      naturalWidth = 256;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      private _src = "";
+      get src() {
+        return this._src;
+      }
+      set src(val: string) {
+        this._src = val;
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", InstantMockImage as unknown as typeof Image);
+
+    const mockManifest: PetManifest = {
+      schemaVersion: 1,
+      id: "vibe-cat-default",
+      name: "Byte",
+      author: "test",
+      defaultScale: 2,
+      personality: {
+        systemPrompt: "",
+        cannedResponses: { done: [], error: [], break: [], chat_fallback: [] },
+      },
+      states: {
+        idle: {
+          type: "spritesheet",
+          file: "idle.png",
+          frameWidth: 64,
+          frameHeight: 64,
+          frames: 4,
+          fps: 2,
+          loop: true,
+        },
+        celebrate: {
+          type: "spritesheet",
+          file: "celebrate.png",
+          frameWidth: 64,
+          frameHeight: 64,
+          frames: 1,
+          fps: 8,
+          loop: false,
+        },
+      },
+    };
+
+    try {
+      const { rerender, unmount } = render(
+        <SpriteCanvas petId="vibe-cat-default" manifest={mockManifest} state="idle" />,
+      );
+      await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(1));
+
+      // Over 140ms of a 2 FPS (500ms/frame) animation, no 60Hz redundant redraws may happen
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      expect(drawImage).toHaveBeenCalledTimes(1);
+
+      // Single-frame non-looping state renders once and stops scheduling
+      drawImage.mockClear();
+      rerender(
+        <SpriteCanvas petId="vibe-cat-default" manifest={mockManifest} state="celebrate" />,
+      );
+      await waitFor(() => expect(drawImage).toHaveBeenCalledTimes(1));
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      expect(drawImage).toHaveBeenCalledTimes(1);
+
+      unmount();
+    } finally {
+      vi.stubGlobal("Image", OriginalImage);
+      getCtxSpy.mockRestore();
+      readAssetSpy.mockRestore();
+    }
+  });
+
+  it("hydrates cached background update info when lazy Control Hub reopens", async () => {
+    const cfgSpy = vi.spyOn(api, "getConfig").mockResolvedValue(MOCK_CONFIG);
+    const cachedSpy = vi.spyOn(api, "getCachedUpdateInfo").mockResolvedValue({
+      currentVersion: "0.5.3",
+      latestVersion: "0.5.4",
+      updateAvailable: true,
+      releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
+      releaseNotes: "Memory optimization",
+      assetName: "VibePet_0.5.4_x64-setup.exe",
+      downloadUrl: "https://example.invalid/setup.exe",
+      assetSizeBytes: 1024,
+      expectedSha256: null,
+      canSelfInstall: true,
+    });
+
+    render(<HubApp />);
+    expect(
+      await screen.findByRole("button", { name: /Update v0\.5\.4/i }),
+    ).toBeInTheDocument();
+
+    cachedSpy.mockRestore();
+    cfgSpy.mockRestore();
+  });
+});
+

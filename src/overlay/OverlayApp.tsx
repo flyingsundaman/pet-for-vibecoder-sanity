@@ -589,7 +589,14 @@ export function OverlayApp() {
       .catch(() => {});
 
     const intervalId = window.setInterval(async () => {
-      if (!active || tickInFlight || draggingRef.current) return;
+      if (
+        !active ||
+        tickInFlight ||
+        draggingRef.current ||
+        (typeof document !== "undefined" && document.hidden)
+      ) {
+        return;
+      }
       const now = performance.now();
       const dt = Math.min((now - lastTickMs) / 1000, 0.08);
       lastTickMs = now;
@@ -602,10 +609,23 @@ export function OverlayApp() {
 
       if (!bodyRef.current || !boundsRef.current || draggingRef.current) return;
 
+      const physCfg = physicsCfgRef.current;
+      const toy = toyRef.current;
+      const stage = fetchStageRef.current;
+      if (
+        (physCfg.paused ||
+          (!physCfg.roamingEnabled &&
+            bodyRef.current.grounded &&
+            Math.abs(bodyRef.current.vx) < 0.5 &&
+            Math.abs(bodyRef.current.vy) < 0.5)) &&
+        stage === "idle" &&
+        !(toy && toy.active)
+      ) {
+        return;
+      }
+
       // Determine active chase target for Fetch or Physical Food Drop
       let chaseTarget: ChaseTarget | null = null;
-      const stage = fetchStageRef.current;
-      const toy = toyRef.current;
       const dpr = boundsRef.current.scaleFactor || 1;
       const halfWidth = windowHalfWidthRef.current || 160 * dpr;
 
@@ -627,7 +647,7 @@ export function OverlayApp() {
         bodyRef.current,
         boundsRef.current,
         {
-          ...physicsCfgRef.current,
+          ...physCfg,
           chaseTarget,
         },
         dt,
@@ -983,7 +1003,7 @@ export function OverlayApp() {
         <div
           ref={quickChatRef}
           data-testid="pet-quick-chat"
-          className="mb-2 w-full max-w-[290px] rounded-2xl border border-[#333950] bg-[#151822]/95 p-3 text-[#e6ebf5] shadow-2xl backdrop-blur-md"
+          className="mb-2 w-full max-w-[290px] rounded-2xl border border-[#333950] bg-[#151822]/95 p-3 text-[#e6ebf5] shadow-2xl"
         >
           <div className="mb-2 flex items-center justify-between text-xs text-[#9aa3ba]">
             <span className="flex items-center gap-1.5 font-mono text-[#7be495]">
@@ -1036,7 +1056,7 @@ export function OverlayApp() {
             data-testid="pet-speech-bubble"
             onClick={() => setBubbleVisible(false)}
             title="Click to dismiss"
-            className="mb-2 max-w-[270px] cursor-pointer rounded-2xl rounded-bl-sm border border-[#333950] bg-[#151822]/95 px-3 py-2 text-xs leading-relaxed text-[#e6ebf5] shadow-xl backdrop-blur-md transition hover:border-[#7be495]/60"
+            className="mb-2 max-w-[270px] cursor-pointer rounded-2xl rounded-bl-sm border border-[#333950] bg-[#151822]/95 px-3 py-2 text-xs leading-relaxed text-[#e6ebf5] shadow-xl transition hover:border-[#7be495]/60"
           >
             {status.bubbleText}
           </div>
@@ -1063,7 +1083,7 @@ export function OverlayApp() {
             {feedTrayOpen && (
               <div
                 data-testid="pet-snack-tray"
-                className="mb-1.5 flex items-center gap-1 rounded-xl border border-[#333950] bg-[#151822]/95 px-1.5 py-1 shadow-xl backdrop-blur-md"
+                className="mb-1.5 flex items-center gap-1 rounded-xl border border-[#333950] bg-[#151822]/95 px-1.5 py-1 shadow-xl"
               >
                 {SNACK_MENU.map((snack) => (
                   <button
@@ -1083,7 +1103,7 @@ export function OverlayApp() {
               </div>
             )}
 
-            <div className="rounded-2xl border border-[#333950] bg-[#151822]/95 px-2 py-1.5 shadow-xl backdrop-blur-md">
+            <div className="rounded-2xl border border-[#333950] bg-[#151822]/95 px-2 py-1.5 shadow-xl">
               <div className="flex items-center justify-center gap-0.5">
                 <button
                   type="button"

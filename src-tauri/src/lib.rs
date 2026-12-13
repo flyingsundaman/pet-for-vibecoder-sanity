@@ -36,6 +36,43 @@ use webhook::{HookPresets, WebhookServerState};
 
 const MAX_ACTIVE_PETS: usize = 6;
 const TOY_WINDOW_LOGICAL_SIZE: f64 = 84.0;
+const TOY_IDLE_DESTROY_SECS: u64 = 45;
+pub const SHARED_WEBVIEW2_BROWSER_ARGS: &str = "--process-per-site --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter";
+
+#[cfg(target_os = "windows")]
+fn apply_low_memory_profile(win: &tauri::WebviewWindow) {
+    let _ = win.with_webview(|webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        let controller = webview.controller();
+        unsafe {
+            if let Ok(core) = controller.CoreWebView2() {
+                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                    let _ =
+                        wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(1));
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_low_memory_profile(_win: &tauri::WebviewWindow) {}
+
+fn hide_toy_window_and_mark_idle(app: &AppHandle, state: Option<&AppState>) {
+    if let Some(toy_win) = app.get_webview_window("toy") {
+        let _ = toy_win.set_ignore_cursor_events(true);
+        let _ = toy_win.hide();
+    }
+    if let Some(s) = state {
+        if let Ok(mut guard) = s.toy_hidden_since.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct OverlayHitRegion {
@@ -180,6 +217,8 @@ pub struct AppState {
     pub overlay_hit_regions: RwLock<HashMap<String, OverlayHitRegion>>,
     pub active_drag: Mutex<Option<ActiveOverlayDrag>>,
     pub desktop_toy: Mutex<Option<ActiveDesktopToy>>,
+    pub toy_hidden_since: Mutex<Option<Instant>>,
+    pub latest_update: Mutex<Option<updater::UpdateInfo>>,
 }
 
 fn active_manifest(data_dir: &Path, pet_id: &str) -> PetManifest {
@@ -275,11 +314,13 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
             .skip_taskbar(true)
             .shadow(false)
             .focused(false)
-            .visible(true);
+            .visible(true)
+            .additional_browser_args(SHARED_WEBVIEW2_BROWSER_ARGS);
 
         if let Ok(win) = builder.build() {
             let _ = win.set_ignore_cursor_events(true);
             attach_pet_overlay_guards(app, &win);
+            apply_low_memory_profile(&win);
             if let Some((wa, dpr)) = monitor_metrics {
                 let win_w = (320.0 * dpr) as i32;
                 let win_h = (340.0 * dpr) as i32;
@@ -297,7 +338,7 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
         }
     }
 
-    // Close any dynamic `overlay-*` windows whose slot was deleted
+    // Destroy any dynamic `overlay-*` windows whose slot was deleted
     for (label, win) in app.webview_windows() {
         if label.starts_with("overlay-") && !active_labels.contains(&label) {
             safety::invalidate_cached_hwnd(&label);
@@ -307,22 +348,29 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
                     if let Ok(mut regions) = state.overlay_hit_regions.write() {
                         regions.remove(instance_id);
                     }
-                    if let Ok(mut toy_guard) = state.desktop_toy.lock() {
-                        if toy_guard
-                            .as_ref()
-                            .is_some_and(|t| t.owner_instance_id == instance_id)
-                        {
-                            *toy_guard = None;
-                            if let Some(toy_win) = app.get_webview_window("toy") {
-                                let _ = toy_win.set_ignore_cursor_events(true);
-                                let _ = toy_win.hide();
+                    let should_hide_toy = state
+                        .desktop_toy
+                        .lock()
+                        .ok()
+                        .map(|mut toy_guard| {
+                            if toy_guard
+                                .as_ref()
+                                .is_some_and(|t| t.owner_instance_id == instance_id)
+                            {
+                                *toy_guard = None;
+                                true
+                            } else {
+                                false
                             }
-                        }
+                        })
+                        .unwrap_or(false);
+                    if should_hide_toy {
+                        hide_toy_window_and_mark_idle(app, Some(&state));
                     }
                 }
             }
             let _ = win.hide();
-            let _ = win.close();
+            let _ = win.destroy();
         }
     }
 }
@@ -831,13 +879,49 @@ fn reset_coding_streak(app: AppHandle, state: State<AppState>) -> Result<(), Str
     Ok(())
 }
 
-#[tauri::command]
-fn open_hub_window(app: AppHandle) {
+fn open_hub_internal(app: &AppHandle, check_updates: bool) {
     if let Some(hub) = app.get_webview_window("hub") {
         let _ = hub.show();
         let _ = hub.unminimize();
         let _ = hub.set_focus();
+        if check_updates {
+            let _ = app.emit_to("hub", "trigger-update-check", ());
+        }
+        return;
     }
+
+    let url = if check_updates {
+        "index.html#/hub?checkUpdates=1"
+    } else {
+        "index.html#/hub"
+    };
+    let builder = WebviewWindowBuilder::new(app, "hub", WebviewUrl::App(url.into()))
+        .title("VibePet — Control Hub")
+        .inner_size(1060.0, 720.0)
+        .min_inner_size(840.0, 580.0)
+        .resizable(true)
+        .center()
+        .visible(true)
+        .additional_browser_args(SHARED_WEBVIEW2_BROWSER_ARGS);
+
+    if let Ok(hub) = builder.build() {
+        apply_low_memory_profile(&hub);
+        hub.on_window_event(|ev| {
+            if let WindowEvent::Destroyed = ev {
+                safety::invalidate_cached_hwnd("hub");
+            }
+        });
+        let _ = hub.set_focus();
+    }
+}
+
+fn build_and_open_hub_window(app: &AppHandle) {
+    open_hub_internal(app, false);
+}
+
+#[tauri::command]
+fn open_hub_window(app: AppHandle) {
+    open_hub_internal(&app, false);
 }
 
 #[tauri::command]
@@ -875,22 +959,28 @@ fn attach_pet_overlay_guards(app: &AppHandle, win: &tauri::WebviewWindow) {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             if label == "toy" {
-                if let Some(toy_win) = app_handle.get_webview_window("toy") {
-                    let _ = toy_win.set_ignore_cursor_events(true);
-                    let _ = toy_win.hide();
-                }
                 if let Some(state) = app_handle.try_state::<AppState>() {
+                    hide_toy_window_and_mark_idle(&app_handle, Some(&state));
                     if let Ok(mut guard) = state.desktop_toy.lock() {
                         if let Some(toy) = guard.take() {
                             let ev = toy.to_event(false);
                             emit_toy_state(&app_handle, &ev);
                         }
                     }
+                } else {
+                    hide_toy_window_and_mark_idle(&app_handle, None);
                 }
             }
         }
         WindowEvent::Destroyed => {
             safety::invalidate_cached_hwnd(&label);
+            if label == "toy" {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut guard) = state.toy_hidden_since.lock() {
+                        *guard = None;
+                    }
+                }
+            }
         }
         _ => {}
     });
@@ -1298,9 +1388,11 @@ fn ensure_toy_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .shadow(false)
         .focused(false)
         .visible(false)
+        .additional_browser_args(SHARED_WEBVIEW2_BROWSER_ARGS)
         .build()
         .map_err(|e| format!("Failed creating desktop toy window: {e}"))?;
     attach_pet_overlay_guards(app, &win);
+    apply_low_memory_profile(&win);
     Ok(win)
 }
 
@@ -1366,7 +1458,10 @@ fn spawn_desktop_prop(
     let start_x = safety::safe_clamp(pet_center_x + start_offset_x, min_x, max_x);
     let start_y = safety::safe_clamp(pet_center_y - start_offset_y, min_y, floor_y);
 
-    // Pre-warmed transparent "toy" window shows immediately with 0ms WebView2 boot latency
+    // Lazily spawn (or reuse cached) transparent "toy" window with single-renderer profile
+    if let Ok(mut hidden_guard) = state.toy_hidden_since.lock() {
+        *hidden_guard = None;
+    }
     let toy_win = ensure_toy_window(app)?;
     let _ = toy_win.set_ignore_cursor_events(true);
     let _ = toy_win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
@@ -1553,10 +1648,7 @@ fn complete_food_eat(
         .lock()
         .ok()
         .and_then(|mut guard| guard.take());
-    if let Some(toy_win) = app.get_webview_window("toy") {
-        let _ = toy_win.set_ignore_cursor_events(true);
-        let _ = toy_win.hide();
-    }
+    hide_toy_window_and_mark_idle(&app, Some(&state));
     let snack = taken
         .as_ref()
         .and_then(|t| t.snack_kind)
@@ -1781,8 +1873,21 @@ fn get_app_version() -> String {
 }
 
 #[tauri::command]
-async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
-    updater::check_latest_release().await
+fn get_cached_update_info(state: State<AppState>) -> Option<updater::UpdateInfo> {
+    state.latest_update.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<updater::UpdateInfo, String> {
+    let info = updater::check_latest_release().await?;
+    if let Ok(mut guard) = state.latest_update.lock() {
+        *guard = if info.update_available {
+            Some(info.clone())
+        } else {
+            None
+        };
+    }
+    Ok(info)
 }
 
 #[tauri::command]
@@ -1808,8 +1913,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show_hub" => open_hub_window(app.clone()),
             "check_updates" => {
-                open_hub_window(app.clone());
-                let _ = app.emit("trigger-update-check", ());
+                open_hub_internal(app, true);
             }
             "toggle_pet" => {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -2462,13 +2566,39 @@ fn spawn_background_loops(
             if release_grabbed_toy {
                 finish_toy_grab(&app_hit, &state);
             } else if let Some(exp) = expired_toy {
-                if let Some(toy_win) = app_hit.get_webview_window("toy") {
-                    let _ = toy_win.set_ignore_cursor_events(true);
-                    let _ = toy_win.hide();
-                }
+                hide_toy_window_and_mark_idle(&app_hit, Some(&state));
                 emit_toy_state(&app_hit, &exp);
             } else if let Some(ev) = toy_emit {
                 emit_toy_state(&app_hit, &ev);
+            }
+
+            if tick_count.is_multiple_of(60) {
+                let toy_inactive = state
+                    .desktop_toy
+                    .lock()
+                    .map(|g| g.is_none())
+                    .unwrap_or(false);
+                if toy_inactive {
+                    let stale_hidden = state
+                        .toy_hidden_since
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.map(|since| {
+                                since.elapsed() >= Duration::from_secs(TOY_IDLE_DESTROY_SECS)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if stale_hidden {
+                        if let Ok(mut g) = state.toy_hidden_since.lock() {
+                            *g = None;
+                        }
+                        if let Some(toy_win) = app_hit.get_webview_window("toy") {
+                            safety::invalidate_cached_hwnd("toy");
+                            let _ = toy_win.destroy();
+                        }
+                    }
+                }
             }
 
             // (d) Reaction expiry check (~500ms cadence): return finished Celebrate/Walk reactions to Coding/Idle
@@ -2624,9 +2754,11 @@ pub fn run() {
         overlay_hit_regions: RwLock::new(HashMap::new()),
         active_drag: Mutex::new(None),
         desktop_toy: Mutex::new(None),
+        toy_hidden_since: Mutex::new(None),
+        latest_update: Mutex::new(None),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -2671,17 +2803,11 @@ pub fn run() {
                 webhook::spawn_webhook_server(webhook_port, wh_state);
             });
 
-            // Pre-warmed transparent toy/food window starts hidden & click-through (zero WebView2 spawn delay!)
-            if let Some(toy_win) = handle.get_webview_window("toy") {
-                let _ = toy_win.set_ignore_cursor_events(true);
-                let _ = toy_win.hide();
-                attach_pet_overlay_guards(&handle, &toy_win);
-            }
-
             // Position primary overlay slightly above bottom-right taskbar so it lands smoothly with gravity
             if let Some(overlay) = handle.get_webview_window("overlay") {
                 let _ = overlay.set_ignore_cursor_events(true);
                 attach_pet_overlay_guards(&handle, &overlay);
+                apply_low_memory_profile(&overlay);
                 if let Ok(Some(monitor)) = overlay.current_monitor() {
                     let wa = monitor.work_area();
                     let dpr = monitor.scale_factor();
@@ -2701,22 +2827,9 @@ pub fn run() {
             // Spawn any extra configured multi-pet windows immediately
             sync_pet_windows(&handle, &initial_config);
 
-            // Hide Control Hub on window close; on returning launches start silently in tray
-            if let Some(hub) = handle.get_webview_window("hub") {
-                if initial_config.onboarding_completed {
-                    let _ = hub.hide();
-                }
-                let hub_clone = hub.clone();
-                hub.on_window_event(move |ev| match ev {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = hub_clone.hide();
-                    }
-                    WindowEvent::Destroyed => {
-                        safety::invalidate_cached_hwnd("hub");
-                    }
-                    _ => {}
-                });
+            // Spawn Control Hub on startup ONLY during first-time onboarding; returning users stay in tray
+            if !initial_config.onboarding_completed {
+                build_and_open_hub_window(&handle);
             }
 
             let handle_update = handle.clone();
@@ -2724,6 +2837,11 @@ pub fn run() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 if let Ok(info) = updater::check_latest_release().await {
                     if info.update_available {
+                        if let Some(state) = handle_update.try_state::<AppState>() {
+                            if let Ok(mut guard) = state.latest_update.lock() {
+                                *guard = Some(info.clone());
+                            }
+                        }
                         let _ = handle_update.emit("update-available", &info);
                     }
                 }
@@ -2775,9 +2893,45 @@ pub fn run() {
             grab_desktop_toy,
             release_desktop_toy,
             get_app_version,
+            get_cached_update_info,
             check_for_updates,
             install_app_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running VibePet");
+        .build(tauri::generate_context!())
+        .expect("error while building VibePet");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            // Closing Hub or hiding overlays must keep the tray companion resident;
+            // explicit tray Quit and installer relaunch set an exit code.
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHARED_WEBVIEW2_BROWSER_ARGS;
+
+    #[test]
+    fn tauri_conf_boots_only_overlay_with_matching_browser_args() {
+        let conf_str = include_str!("../tauri.conf.json");
+        let parsed: serde_json::Value = serde_json::from_str(conf_str).expect("valid tauri.conf.json");
+        let windows = parsed["app"]["windows"]
+            .as_array()
+            .expect("app.windows array");
+        assert_eq!(
+            windows.len(),
+            1,
+            "Only the lightweight primary overlay window should boot at startup"
+        );
+        assert_eq!(windows[0]["label"], "overlay");
+        assert_eq!(
+            windows[0]["additionalBrowserArgs"].as_str(),
+            Some(SHARED_WEBVIEW2_BROWSER_ARGS),
+            "Static overlay additionalBrowserArgs must match dynamic builders identically"
+        );
+    }
 }

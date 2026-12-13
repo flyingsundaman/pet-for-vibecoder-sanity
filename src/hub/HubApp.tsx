@@ -44,7 +44,7 @@ export function HubApp() {
   const [tab, setTab] = useState<HubTab>("hooks");
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [pets, setPets] = useState<PetSummary[]>([]);
-  const [appVersion, setAppVersion] = useState("0.5.2");
+  const [appVersion, setAppVersion] = useState("0.5.3");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -119,12 +119,17 @@ export function HubApp() {
       api.listPets(),
       api.getRuntimeStatus(),
       api.getAppVersion(),
+      api.getCachedUpdateInfo(),
     ])
-      .then(([cfg, petList, rt, ver]) => {
+      .then(([cfg, petList, rt, ver, cachedUpdate]) => {
         setConfig(cfg);
         setPets(petList);
         setStatus(rt);
         setAppVersion(ver);
+        if (cachedUpdate?.updateAvailable) {
+          setUpdateInfo(cachedUpdate);
+          setUpdateBannerDismissed(false);
+        }
       })
       .catch((err) => {
         setUpdateMessage(`Startup sync failed: ${String(err)}`);
@@ -157,6 +162,11 @@ export function HubApp() {
       })
       .then((fn) => (unlistenTriggerUpdate = fn))
       .catch(() => {});
+
+    if (window.location.hash.includes("checkUpdates=1")) {
+      window.location.hash = "#/hub";
+      void handleCheckUpdates(true);
+    }
 
     return () => {
       unlistenStatus?.();

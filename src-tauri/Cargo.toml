@@ -1,6 +1,6 @@
 [package]
 name = "pet-for-vibecoder-sanity"
-version = "0.5.2"
+version = "0.5.3"
 description = "Lightweight desktop pet companion for vibecoder sanity"
 authors = ["flyingsundaman"]
 license = "MIT"
@@ -33,6 +33,8 @@ base64 = "0.22"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
