@@ -16,6 +16,21 @@ pub trait OsPlatformAdapter: Send + Sync {
     /// Returns `Some(true)` if the physical primary mouse button is currently held down,
     /// `Some(false)` if released, or `None` on platforms that rely on DOM pointer events.
     fn is_primary_mouse_button_down(&self) -> Option<bool>;
+
+    /// Non-blocking cursor coordinates in physical desktop pixels.
+    fn cursor_screen_pos(&self) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Non-blocking visible window screen rect `(x, y, width, height)` for a cached native handle.
+    fn window_screen_rect(&self, _hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    /// Returns `true` if the cached native handle still refers to a live OS window.
+    fn is_window_valid(&self, _hwnd: isize) -> bool {
+        false
+    }
 }
 
 pub fn create_platform_adapter() -> Box<dyn OsPlatformAdapter> {

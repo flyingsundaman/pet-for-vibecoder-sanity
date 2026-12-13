@@ -5,7 +5,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
 use tokio::sync::mpsc::UnboundedSender;
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -17,9 +17,10 @@ use windows_sys::Win32::UI::Shell::{
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, TranslateMessage,
-    EVENT_SYSTEM_FOREGROUND, MSG, SM_SWAPBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, SM_SWAPBUTTON,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 static EVENT_TX: OnceLock<UnboundedSender<ActiveWindowInfo>> = OnceLock::new();
@@ -125,7 +126,7 @@ unsafe extern "system" fn win_event_callback(
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if IsWindowVisible(hwnd) == 0 {
+    if lparam == 0 || IsWindowVisible(hwnd) == 0 {
         return 1;
     }
     let list = &mut *(lparam as *mut Vec<RunningAppInfo>);
@@ -196,5 +197,51 @@ impl OsPlatformAdapter for WindowsAdapter {
             let vkey = if swapped { VK_RBUTTON } else { VK_LBUTTON } as i32;
             Some((GetAsyncKeyState(vkey) as u16 & 0x8000) != 0)
         }
+    }
+
+    fn cursor_screen_pos(&self) -> Option<(f64, f64)> {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                Some((pt.x as f64, pt.y as f64))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn window_screen_rect(&self, hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        if hwnd == 0 {
+            return None;
+        }
+        let raw = hwnd as HWND;
+        unsafe {
+            if IsWindow(raw) == 0 || IsWindowVisible(raw) == 0 {
+                return None;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(raw, &mut rect) == 0 {
+                return None;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w <= 0 || h <= 0 {
+                None
+            } else {
+                Some((rect.left, rect.top, w, h))
+            }
+        }
+    }
+
+    fn is_window_valid(&self, hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe { IsWindow(hwnd as HWND) != 0 }
     }
 }

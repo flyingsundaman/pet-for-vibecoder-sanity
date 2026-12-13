@@ -49,9 +49,12 @@ export function SpriteCanvas({
 
     const img = new Image();
     let rafId = 0;
+    let disposed = false;
+    let triedFallback = false;
     let startTime = performance.now();
 
     const render = (now: number) => {
+      if (disposed) return;
       if (img.complete && img.naturalWidth > 0) {
         const slice = computeSpriteSlice(anim, now - startTime);
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -72,12 +75,17 @@ export function SpriteCanvas({
     };
 
     const startLoop = () => {
-      if (rafId) return;
+      if (disposed || rafId) return;
       startTime = performance.now();
       rafId = requestAnimationFrame(render);
     };
 
     img.onload = startLoop;
+    img.onerror = () => {
+      if (disposed || triedFallback) return;
+      triedFallback = true;
+      img.src = "/builtin-pets/vibe-cat-default/idle.png";
+    };
     img.src = assetSrc;
 
     if (img.complete && img.naturalWidth > 0) {
@@ -85,7 +93,9 @@ export function SpriteCanvas({
     }
 
     return () => {
+      disposed = true;
       img.onload = null;
+      img.onerror = null;
       if (rafId) cancelAnimationFrame(rafId);
     };
   }, [anim, assetSrc, scale]);

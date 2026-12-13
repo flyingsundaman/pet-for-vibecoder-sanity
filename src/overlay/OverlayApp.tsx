@@ -127,6 +127,9 @@ export function OverlayApp() {
 
   // Physics, drag, and fetch/eat choreography refs (kept out of React render cycle for 0-jank motion)
   const draggingRef = useRef(false);
+  const dragSeqRef = useRef(0);
+  const lastDoubleClickAtRef = useRef(0);
+  const windowHalfWidthRef = useRef(160);
   const bodyRef = useRef<PetPhysicsBody | null>(null);
   const boundsRef = useRef<DesktopBounds | null>(null);
   const refreshBoundsRef = useRef<(() => Promise<void>) | null>(null);
@@ -142,6 +145,19 @@ export function OverlayApp() {
   useEffect(() => {
     menuPinnedRef.current = menuPinned;
   }, [menuPinned]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const win = getCurrentWindow();
+    if (chatOpen) {
+      win
+        .setFocusable(true)
+        .then(() => win.setFocus())
+        .catch(() => {});
+    } else {
+      win.setFocusable(false).catch(() => {});
+    }
+  }, [chatOpen]);
 
   const showFloatingBurst = useCallback((text: string) => {
     setFloatingBurst({ id: Date.now(), text });
@@ -371,7 +387,19 @@ export function OverlayApp() {
 
     api
       .onToyState((ev) => {
-        if (ev.ownerInstanceId !== instanceId) return;
+        if (ev.ownerInstanceId !== instanceId) {
+          if (fetchStageRef.current !== "idle") {
+            if (eatFinishTimer.current) {
+              window.clearTimeout(eatFinishTimer.current);
+              eatFinishTimer.current = null;
+            }
+            toyRef.current = null;
+            fetchStageRef.current = "idle";
+            setIsChasing(false);
+            setIsEating(false);
+          }
+          return;
+        }
         if (!ev.active) {
           if (eatFinishTimer.current) {
             window.clearTimeout(eatFinishTimer.current);
@@ -451,6 +479,7 @@ export function OverlayApp() {
         ]);
         if (!monitor || !active) return;
         const dpr = monitor.scaleFactor || 1;
+        windowHalfWidthRef.current = size.width > 0 ? size.width * 0.5 : 160 * dpr;
         const wa = monitor.workArea ?? {
           position: monitor.position,
           size: monitor.size,
@@ -510,14 +539,13 @@ export function OverlayApp() {
       .catch(() => {});
 
     api
-      .onOverlayDragEnded(async (ev) => {
+      .onOverlayDragEnded((ev) => {
         if (ev.instanceId !== instanceId || !active) return;
+        const endedSeq = dragSeqRef.current;
         setIsDragging(false);
         setDragTiltDeg(0);
         setLiftedHigh(false);
 
-        await refreshMonitorBounds();
-        if (!active) return;
         const floorY = boundsRef.current?.floorY ?? ev.y;
         const stayedGrounded = !ev.moved && ev.y >= floorY - 4;
         bodyRef.current = {
@@ -533,12 +561,23 @@ export function OverlayApp() {
         draggingRef.current = false;
         syncHitRects(false);
 
-        // Single-click (without drag) = instant tactile pet squish & hearts!
+        // Refresh monitor bounds in the background without racing any subsequent fast drag!
+        void refreshMonitorBounds().then(() => {
+          if (!active || dragSeqRef.current !== endedSeq || draggingRef.current) return;
+          const nextFloorY = boundsRef.current?.floorY;
+          if (bodyRef.current && nextFloorY !== undefined && bodyRef.current.y >= nextFloorY - 4) {
+            bodyRef.current.y = nextFloorY;
+            bodyRef.current.grounded = true;
+          }
+        });
+
+        // Single-click (without drag or recent double-click) = instant tactile pet squish & hearts!
         // Delayed 210ms so double-clicking for Quick Chat cleanly cancels the pat.
-        if (!ev.moved) {
+        if (!ev.moved && Date.now() - lastDoubleClickAtRef.current >= 450) {
           if (clickPatTimer.current) window.clearTimeout(clickPatTimer.current);
           clickPatTimer.current = window.setTimeout(() => {
             clickPatTimer.current = null;
+            if (Date.now() - lastDoubleClickAtRef.current < 450) return;
             triggerPatAction();
           }, 210);
         }
@@ -556,22 +595,23 @@ export function OverlayApp() {
       lastTickMs = now;
 
       monitorRefreshCounter += 1;
-      if (monitorRefreshCounter >= 90) {
+      if (monitorRefreshCounter >= 180) {
         monitorRefreshCounter = 0;
         await refreshMonitorBounds();
       }
 
-      if (!bodyRef.current || !boundsRef.current) return;
+      if (!bodyRef.current || !boundsRef.current || draggingRef.current) return;
 
       // Determine active chase target for Fetch or Physical Food Drop
       let chaseTarget: ChaseTarget | null = null;
       const stage = fetchStageRef.current;
       const toy = toyRef.current;
       const dpr = boundsRef.current.scaleFactor || 1;
+      const halfWidth = windowHalfWidthRef.current || 160 * dpr;
 
       if (stage === "chasing" && toy && toy.active) {
         chaseTarget = {
-          targetX: toy.x - 160 * dpr,
+          targetX: toy.x - halfWidth,
           speedMultiplier: toy.mode === "food" ? 2.8 : 3.6,
           stopToleranceLogical: toy.mode === "food" ? 28 : 22,
         };
@@ -604,7 +644,7 @@ export function OverlayApp() {
 
       // Advance Fetch / Physical Food Eat Choreography (STRICTLY gated by `toy.canCatch`!)
       if (stage === "chasing" && toy && toy.active && toy.canCatch) {
-        const petCenterX = step.body.x + 160 * dpr;
+        const petCenterX = step.body.x + halfWidth;
         const reachRadius = (toy.mode === "food" ? 56 : 48) * dpr;
         const horizontalClose =
           step.arrivedAtChaseTarget || Math.abs(petCenterX - toy.x) <= reachRadius;
@@ -656,7 +696,7 @@ export function OverlayApp() {
         }
       }
 
-      if (step.moved) {
+      if (step.moved && !draggingRef.current) {
         tickInFlight = true;
         const targetX = Math.round(step.body.x);
         const targetY = Math.round(step.body.y);
@@ -776,11 +816,13 @@ export function OverlayApp() {
       if (clickPatTimer.current) window.clearTimeout(clickPatTimer.current);
       clickPatTimer.current = window.setTimeout(() => {
         clickPatTimer.current = null;
+        if (Date.now() - lastDoubleClickAtRef.current < 450) return;
         triggerPatAction();
       }, 210);
       return;
     }
     e.preventDefault();
+    dragSeqRef.current += 1;
     draggingRef.current = true;
     setIsWalking(false);
     api.beginOverlayDrag(instanceId).catch(() => {
@@ -965,6 +1007,12 @@ export function OverlayApp() {
             <input
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setChatOpen(false);
+                }
+              }}
               placeholder="Rubber-duck a bug..."
               autoFocus
               className="w-full rounded-lg border border-[#333950] bg-[#0e1017] px-2.5 py-1.5 text-xs text-white placeholder-[#68718a] focus:border-[#7be495] focus:outline-none"
@@ -1149,6 +1197,7 @@ export function OverlayApp() {
           data-testid="pet-sprite-hitbox"
           onMouseDown={handleDragStart}
           onDoubleClick={() => {
+            lastDoubleClickAtRef.current = Date.now();
             if (clickPatTimer.current) {
               window.clearTimeout(clickPatTimer.current);
               clickPatTimer.current = null;

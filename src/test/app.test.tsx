@@ -13,6 +13,7 @@ import { HooksTab } from "../hub/HooksTab";
 import { HubApp } from "../hub/HubApp";
 import { PetStudioTab } from "../hub/PetStudioTab";
 import { OverlayApp } from "../overlay/OverlayApp";
+import { ToyOverlay } from "../overlay/ToyOverlay";
 import type { AppConfig } from "../types";
 
 const MOCK_CONFIG: AppConfig = {
@@ -497,5 +498,74 @@ describe("AiTab active model presets", () => {
     await waitFor(() => expect(hasKeySpy).toHaveBeenCalledWith("anthropic"));
 
     hasKeySpy.mockRestore();
+  });
+});
+
+describe("OverlayApp & ToyOverlay stability regressions", () => {
+  it("handles inverted desktop bounds and NaN inputs in stepPetPhysics without jitter or NaN output", () => {
+    const invertedBounds: DesktopBounds = {
+      minX: 300,
+      maxX: 100, // intentionally inverted
+      minY: 500,
+      floorY: 200, // intentionally inverted
+      scaleFactor: 0,
+    };
+    const body = createInitialPhysicsBody(Number.NaN, Number.NaN, false, () => 0.5);
+    const res = stepPetPhysics(
+      body,
+      invertedBounds,
+      { gravityEnabled: true, roamingEnabled: true, paused: false },
+      Number.NaN,
+      () => 0.5,
+    );
+    expect(Number.isFinite(res.body.x)).toBe(true);
+    expect(Number.isFinite(res.body.y)).toBe(true);
+    expect(res.body.x).toBe(300);
+    expect(res.body.y).toBe(500);
+  });
+
+  it("opens Quick Chat on double-click without accidental delayed pat and closes cleanly on Escape", async () => {
+    const patSpy = vi.spyOn(api, "patPet").mockResolvedValue({
+      hunger: 85,
+      happiness: 93,
+      snacksEaten: 0,
+      fetchesPlayed: 0,
+      lastUpdatedUnix: 1020,
+    });
+
+    render(<OverlayApp />);
+    const hitbox = await screen.findByTestId("pet-sprite-hitbox");
+    fireEvent.mouseDown(hitbox, { button: 0 });
+    fireEvent.doubleClick(hitbox);
+
+    const chatBox = await screen.findByTestId("pet-quick-chat");
+    expect(chatBox).toBeInTheDocument();
+
+    // Wait past the 210ms single-click pat debounce to prove double-click suppressed patPet
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(patSpy).not.toHaveBeenCalled();
+
+    const input = screen.getByPlaceholderText(/Rubber-duck a bug/i);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("pet-quick-chat")).not.toBeInTheDocument();
+    });
+
+    patSpy.mockRestore();
+  });
+
+  it("renders ToyOverlay pixel canvas and releases cleanly on blur/pointerup", async () => {
+    const releaseSpy = vi.spyOn(api, "releaseDesktopToy").mockResolvedValue(undefined);
+    window.location.hash = "#/toy?toy=ball";
+
+    render(<ToyOverlay />);
+    expect(await screen.findByTestId("desktop-toy-canvas")).toBeInTheDocument();
+
+    fireEvent.pointerUp(window);
+    fireEvent.blur(window);
+    await waitFor(() => expect(releaseSpy).toHaveBeenCalledTimes(2));
+
+    window.location.hash = "";
+    releaseSpy.mockRestore();
   });
 });

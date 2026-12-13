@@ -5,6 +5,7 @@ pub mod models;
 pub mod os;
 pub mod petpack;
 pub mod rules;
+pub mod safety;
 pub mod sanity;
 pub mod updater;
 pub mod webhook;
@@ -278,6 +279,7 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
 
         if let Ok(win) = builder.build() {
             let _ = win.set_ignore_cursor_events(true);
+            attach_pet_overlay_guards(app, &win);
             if let Some((wa, dpr)) = monitor_metrics {
                 let win_w = (320.0 * dpr) as i32;
                 let win_h = (340.0 * dpr) as i32;
@@ -298,14 +300,29 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
     // Close any dynamic `overlay-*` windows whose slot was deleted
     for (label, win) in app.webview_windows() {
         if label.starts_with("overlay-") && !active_labels.contains(&label) {
-            let _ = win.close();
+            safety::invalidate_cached_hwnd(&label);
             if let Some(instance_id) = label.strip_prefix("overlay-") {
                 if let Some(state) = app.try_state::<AppState>() {
+                    finish_active_drag(app, &state, Some(instance_id));
                     if let Ok(mut regions) = state.overlay_hit_regions.write() {
                         regions.remove(instance_id);
                     }
+                    if let Ok(mut toy_guard) = state.desktop_toy.lock() {
+                        if toy_guard
+                            .as_ref()
+                            .is_some_and(|t| t.owner_instance_id == instance_id)
+                        {
+                            *toy_guard = None;
+                            if let Some(toy_win) = app.get_webview_window("toy") {
+                                let _ = toy_win.set_ignore_cursor_events(true);
+                                let _ = toy_win.hide();
+                            }
+                        }
+                    }
                 }
             }
+            let _ = win.hide();
+            let _ = win.close();
         }
     }
 }
@@ -851,6 +868,102 @@ fn set_overlay_hit_rects(
     }
 }
 
+fn attach_pet_overlay_guards(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let label = win.label().to_string();
+    let app_handle = app.clone();
+    win.on_window_event(move |ev| match ev {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if label == "toy" {
+                if let Some(toy_win) = app_handle.get_webview_window("toy") {
+                    let _ = toy_win.set_ignore_cursor_events(true);
+                    let _ = toy_win.hide();
+                }
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(mut guard) = state.desktop_toy.lock() {
+                        if let Some(toy) = guard.take() {
+                            let ev = toy.to_event(false);
+                            emit_toy_state(&app_handle, &ev);
+                        }
+                    }
+                }
+            }
+        }
+        WindowEvent::Destroyed => {
+            safety::invalidate_cached_hwnd(&label);
+        }
+        _ => {}
+    });
+}
+
+fn nonblocking_cursor_pos(
+    os: &dyn OsPlatformAdapter,
+    win: &tauri::WebviewWindow,
+) -> Option<(f64, f64)> {
+    if let Some(pos) = os.cursor_screen_pos() {
+        return Some(pos);
+    }
+    win.cursor_position().ok().map(|p| (p.x, p.y))
+}
+
+#[cfg(target_os = "windows")]
+fn cached_hwnd_for_window(os: &dyn OsPlatformAdapter, win: &tauri::WebviewWindow) -> Option<isize> {
+    let label = win.label();
+    if let Some(hwnd) = safety::get_cached_hwnd(label) {
+        if os.is_window_valid(hwnd) {
+            return Some(hwnd);
+        }
+        safety::invalidate_cached_hwnd(label);
+    }
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = raw.0 as isize;
+        if hwnd != 0 {
+            safety::set_cached_hwnd(label, hwnd);
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn cached_hwnd_for_window(_os: &dyn OsPlatformAdapter, _win: &tauri::WebviewWindow) -> Option<isize> {
+    None
+}
+
+fn nonblocking_window_rect(
+    os: &dyn OsPlatformAdapter,
+    win: &tauri::WebviewWindow,
+) -> Option<(i32, i32, i32, i32)> {
+    if let Some(hwnd) = cached_hwnd_for_window(os, win) {
+        if let Some(rect) = os.window_screen_rect(hwnd) {
+            return Some(rect);
+        }
+        if !os.is_window_valid(hwnd) {
+            safety::invalidate_cached_hwnd(win.label());
+        }
+        return None;
+    }
+    if !win.is_visible().unwrap_or(false) {
+        return None;
+    }
+    let pos = win.inner_position().or_else(|_| win.outer_position()).ok()?;
+    let size = win.outer_size().ok()?;
+    Some((pos.x, pos.y, size.width as i32, size.height as i32))
+}
+
+fn nonblocking_window_pos(
+    os: &dyn OsPlatformAdapter,
+    win: &tauri::WebviewWindow,
+) -> Option<(i32, i32)> {
+    nonblocking_window_rect(os, win).map(|(x, y, _, _)| (x, y))
+}
+
+fn emit_toy_state(app: &AppHandle, ev: &DesktopToyEvent) {
+    let owner_label = window_label_for_slot(&ev.owner_instance_id);
+    let _ = app.emit_to("toy", "toy-state", ev);
+    let _ = app.emit_to(&owner_label, "toy-state", ev);
+}
+
 fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option<&str>) {
     let finished = if let Ok(mut guard) = state.active_drag.lock() {
         match guard.as_ref() {
@@ -872,11 +985,11 @@ fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option
         }
     }
 
-    // Read actual OS window position on release so physics never drifts from OS clamping
+    // Read actual OS window position on release without risking a tao main-thread panic
     let (final_x, final_y) = app
         .get_webview_window(&drag.label)
-        .and_then(|w| w.outer_position().ok())
-        .map(|p| (p.x as f64, p.y as f64))
+        .and_then(|w| nonblocking_window_pos(&*state.os_adapter, &w))
+        .map(|(x, y)| (x as f64, y as f64))
         .unwrap_or((drag.last_x, drag.last_y));
 
     // If the user held the pet still before dropping, release with zero throw momentum
@@ -887,7 +1000,8 @@ fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option
         models::clamp_drag_release_velocity(drag.vx, drag.vy, drag.dpr)
     };
 
-    let _ = app.emit(
+    let _ = app.emit_to(
+        &drag.label,
         "overlay-drag-motion",
         OverlayDragMotionEvent {
             instance_id: drag.instance_id.clone(),
@@ -897,7 +1011,8 @@ fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option
         },
     );
 
-    let _ = app.emit(
+    let _ = app.emit_to(
+        &drag.label,
         "overlay-drag-ended",
         OverlayDragEndedEvent {
             instance_id: drag.instance_id,
@@ -914,24 +1029,53 @@ fn monitor_work_area_for_point(
     win: &tauri::WebviewWindow,
     px: f64,
     py: f64,
-) -> Option<(tauri::PhysicalRect<i32, u32>, f64)> {
-    if let Ok(monitors) = win.available_monitors() {
-        for m in monitors {
-            let pos = m.position();
-            let size = m.size();
-            let x0 = pos.x as f64;
-            let y0 = pos.y as f64;
-            let x1 = x0 + size.width as f64;
-            let y1 = y0 + size.height as f64;
-            if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
-                return Some((*m.work_area(), m.scale_factor().max(0.5)));
-            }
+    force_refresh: bool,
+) -> Option<safety::CachedWorkArea> {
+    if !force_refresh {
+        if let Some(cached) = safety::get_cached_monitors_if_fresh() {
+            return safety::pick_work_area_for_point(&cached, px, py);
         }
     }
-    win.current_monitor()
-        .ok()
-        .flatten()
-        .map(|m| (*m.work_area(), m.scale_factor().max(0.5)))
+
+    let mut list: Vec<safety::CachedWorkArea> = Vec::new();
+    if let Ok(monitors) = win.available_monitors() {
+        for m in monitors {
+            let wa = *m.work_area();
+            let dpr = if m.scale_factor().is_finite() {
+                m.scale_factor().max(0.5)
+            } else {
+                1.0
+            };
+            list.push(safety::CachedWorkArea {
+                x: wa.position.x as f64,
+                y: wa.position.y as f64,
+                width: wa.size.width as f64,
+                height: wa.size.height as f64,
+                dpr,
+            });
+        }
+    }
+
+    if list.is_empty() {
+        if let Ok(Some(m)) = win.current_monitor() {
+            let wa = *m.work_area();
+            let dpr = if m.scale_factor().is_finite() {
+                m.scale_factor().max(0.5)
+            } else {
+                1.0
+            };
+            list.push(safety::CachedWorkArea {
+                x: wa.position.x as f64,
+                y: wa.position.y as f64,
+                width: wa.size.width as f64,
+                height: wa.size.height as f64,
+                dpr,
+            });
+        }
+    }
+
+    safety::update_cached_monitors(list.clone());
+    safety::pick_work_area_for_point(&list, px, py)
 }
 
 #[tauri::command]
@@ -944,19 +1088,19 @@ fn begin_overlay_drag(
     let win = app
         .get_webview_window(&label)
         .ok_or_else(|| format!("Overlay window '{label}' not found"))?;
-    let pos = win
-        .outer_position()
-        .map_err(|e| format!("Failed reading window position: {e}"))?;
+    let (pos_x, pos_y) = nonblocking_window_pos(&*state.os_adapter, &win)
+        .ok_or_else(|| "Overlay window is not currently visible".to_string())?;
 
     // Fast click guard: if the primary mouse button is already released by the time IPC arrives,
     // immediately report a non-moved tap so the pet never gets stuck in drag mode.
     if state.os_adapter.is_primary_mouse_button_down() == Some(false) {
-        let _ = app.emit(
+        let _ = app.emit_to(
+            &label,
             "overlay-drag-ended",
             OverlayDragEndedEvent {
                 instance_id,
-                x: pos.x as f64,
-                y: pos.y as f64,
+                x: pos_x as f64,
+                y: pos_y as f64,
                 vx: 0.0,
                 vy: 0.0,
                 moved: false,
@@ -965,10 +1109,12 @@ fn begin_overlay_drag(
         return Ok(());
     }
 
-    let cursor = win
-        .cursor_position()
-        .map_err(|e| format!("Failed reading cursor position: {e}"))?;
-    let dpr = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let (cursor_x, cursor_y) = nonblocking_cursor_pos(&*state.os_adapter, &win)
+        .ok_or_else(|| "Failed reading cursor position".to_string())?;
+    let dpr = monitor_work_area_for_point(&win, cursor_x, cursor_y, true)
+        .map(|m| m.dpr)
+        .unwrap_or(1.0)
+        .max(0.5);
 
     let sprite_rect = state
         .overlay_hit_regions
@@ -990,12 +1136,12 @@ fn begin_overlay_drag(
         *guard = Some(ActiveOverlayDrag {
             instance_id,
             label,
-            offset_x: cursor.x - pos.x as f64,
-            offset_y: cursor.y - pos.y as f64,
-            start_cursor_x: cursor.x,
-            start_cursor_y: cursor.y,
-            last_x: pos.x as f64,
-            last_y: pos.y as f64,
+            offset_x: cursor_x - pos_x as f64,
+            offset_y: cursor_y - pos_y as f64,
+            start_cursor_x: cursor_x,
+            start_cursor_y: cursor_y,
+            last_x: pos_x as f64,
+            last_y: pos_y as f64,
             vx: 0.0,
             vy: 0.0,
             moved: false,
@@ -1141,7 +1287,7 @@ fn ensure_toy_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window("toy") {
         return Ok(existing);
     }
-    WebviewWindowBuilder::new(app, "toy", WebviewUrl::App("index.html#/toy".into()))
+    let win = WebviewWindowBuilder::new(app, "toy", WebviewUrl::App("index.html#/toy".into()))
         .title("VibePet Toy")
         .inner_size(TOY_WINDOW_LOGICAL_SIZE, TOY_WINDOW_LOGICAL_SIZE)
         .resizable(false)
@@ -1153,7 +1299,9 @@ fn ensure_toy_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .focused(false)
         .visible(false)
         .build()
-        .map_err(|e| format!("Failed creating desktop toy window: {e}"))
+        .map_err(|e| format!("Failed creating desktop toy window: {e}"))?;
+    attach_pet_overlay_guards(app, &win);
+    Ok(win)
 }
 
 fn pseudo_jitter() -> (f64, f64) {
@@ -1178,25 +1326,25 @@ fn spawn_desktop_prop(
     let pet_win = app
         .get_webview_window(&pet_label)
         .ok_or_else(|| format!("Pet window '{pet_label}' not found"))?;
-    let pet_pos = pet_win
-        .outer_position()
-        .map_err(|e| format!("Failed reading pet position: {e}"))?;
-    let pet_size = pet_win
-        .outer_size()
-        .map_err(|e| format!("Failed reading pet size: {e}"))?;
+    let (pet_x, pet_y, pet_w, pet_h) = nonblocking_window_rect(&*state.os_adapter, &pet_win)
+        .ok_or_else(|| "Pet overlay window is currently hidden or unavailable".to_string())?;
 
-    let pet_center_x = pet_pos.x as f64 + pet_size.width as f64 * 0.5;
-    let pet_center_y = pet_pos.y as f64 + pet_size.height as f64 * 0.72;
-    let (wa, dpr) = monitor_work_area_for_point(&pet_win, pet_center_x, pet_center_y)
+    let pet_center_x = pet_x as f64 + pet_w as f64 * 0.5;
+    let pet_center_y = pet_y as f64 + pet_h as f64 * 0.72;
+    let wa = monitor_work_area_for_point(&pet_win, pet_center_x, pet_center_y, true)
         .ok_or_else(|| "Unable to determine active monitor".to_string())?;
+    let dpr = wa.dpr.max(0.5);
 
     let toy_half = (TOY_WINDOW_LOGICAL_SIZE * 0.5) * dpr;
-    let min_x = wa.position.x as f64 + toy_half + 10.0 * dpr;
-    let max_x = (wa.position.x + wa.size.width as i32) as f64 - toy_half - 10.0 * dpr;
-    let min_y = wa.position.y as f64 + toy_half;
-    let floor_y = (wa.position.y + wa.size.height as i32) as f64 - toy_half + 12.0 * dpr;
+    let raw_min_x = wa.x + toy_half + 10.0 * dpr;
+    let raw_max_x = wa.x + wa.width - toy_half - 10.0 * dpr;
+    let raw_min_y = wa.y + toy_half;
+    let raw_floor_y = wa.y + wa.height - toy_half + 12.0 * dpr;
 
-    let mid_x = wa.position.x as f64 + wa.size.width as f64 * 0.5;
+    let (min_x, max_x) = safety::safe_bounds_pair(raw_min_x, raw_max_x, raw_min_x);
+    let (min_y, floor_y) = safety::safe_bounds_pair(raw_min_y, raw_floor_y, raw_floor_y);
+
+    let mid_x = wa.x + wa.width * 0.5;
     let dir = if pet_center_x >= mid_x { -1.0 } else { 1.0 };
     let (jitter_x, jitter_y) = pseudo_jitter();
 
@@ -1215,8 +1363,8 @@ fn spawn_desktop_prop(
         ),
     };
 
-    let start_x = (pet_center_x + start_offset_x).clamp(min_x, max_x);
-    let start_y = (pet_center_y - start_offset_y).clamp(min_y, floor_y);
+    let start_x = safety::safe_clamp(pet_center_x + start_offset_x, min_x, max_x);
+    let start_y = safety::safe_clamp(pet_center_y - start_offset_y, min_y, floor_y);
 
     // Pre-warmed transparent "toy" window shows immediately with 0ms WebView2 boot latency
     let toy_win = ensure_toy_window(app)?;
@@ -1240,7 +1388,7 @@ fn spawn_desktop_prop(
         vy,
         rotation: 0.0,
         bounces: 0,
-        home_x: pet_pos.x as f64,
+        home_x: pet_x as f64,
         min_x,
         max_x,
         min_y,
@@ -1257,11 +1405,21 @@ fn spawn_desktop_prop(
     };
     let ev = toy.to_event(true);
 
-    if let Ok(mut guard) = state.desktop_toy.lock() {
+    let prev_owner_cancel = if let Ok(mut guard) = state.desktop_toy.lock() {
+        let prev = guard
+            .as_ref()
+            .filter(|old| old.owner_instance_id != toy.owner_instance_id)
+            .map(|old| old.to_event(false));
         *guard = Some(toy);
-    }
+        prev
+    } else {
+        None
+    };
 
-    let _ = app.emit("toy-state", &ev);
+    if let Some(cancel_ev) = prev_owner_cancel {
+        emit_toy_state(app, &cancel_ev);
+    }
+    emit_toy_state(app, &ev);
     Ok(ev)
 }
 
@@ -1354,7 +1512,7 @@ fn catch_desktop_toy(app: AppHandle, state: State<AppState>, instance_id: String
         None
     };
     if let Some(payload) = ev {
-        let _ = app.emit("toy-state", &payload);
+        emit_toy_state(&app, &payload);
     }
 }
 
@@ -1380,7 +1538,7 @@ fn start_eating_food(app: AppHandle, state: State<AppState>, instance_id: String
         None
     };
     if let Some(payload) = ev {
-        let _ = app.emit("toy-state", &payload);
+        emit_toy_state(&app, &payload);
     }
 }
 
@@ -1404,7 +1562,7 @@ fn complete_food_eat(
         .and_then(|t| t.snack_kind)
         .unwrap_or(SnackKind::Fish);
     if let Some(t) = taken {
-        let _ = app.emit("toy-state", t.to_event(false));
+        emit_toy_state(&app, &t.to_event(false));
     }
 
     let now = models::now_unix_secs();
@@ -1436,17 +1594,20 @@ fn complete_toy_fetch(
         if let Some(toy) = guard.as_mut() {
             let pet_label = window_label_for_slot(&instance_id);
             if let Some(pet_win) = app.get_webview_window(&pet_label) {
-                if let Ok(pet_pos) = pet_win.outer_position() {
-                    let drop_side = if pet_pos.x as f64 > (toy.min_x + toy.max_x) * 0.5 {
+                if let Some((px, _)) = nonblocking_window_pos(&*state.os_adapter, &pet_win) {
+                    let drop_side = if px as f64 > (toy.min_x + toy.max_x) * 0.5 {
                         -64.0 * toy.dpr
                     } else {
                         64.0 * toy.dpr
                     };
-                    let drop_x = (pet_pos.x as f64 + 160.0 * toy.dpr + drop_side)
-                        .clamp(toy.min_x, toy.max_x);
+                    let drop_x = safety::safe_clamp(
+                        px as f64 + 160.0 * toy.dpr + drop_side,
+                        toy.min_x,
+                        toy.max_x,
+                    );
                     toy.x = drop_x;
                     toy.y = toy.floor_y;
-                    toy.home_x = pet_pos.x as f64;
+                    toy.home_x = px as f64;
                 }
             }
             toy.phase = ToyPhase::Ready;
@@ -1472,7 +1633,7 @@ fn complete_toy_fetch(
     };
 
     if let Some(ev) = ready_event {
-        let _ = app.emit("toy-state", ev);
+        emit_toy_state(&app, &ev);
     }
 
     let now = models::now_unix_secs();
@@ -1506,23 +1667,33 @@ fn finish_toy_grab(app: &AppHandle, state: &AppState) {
             } else {
                 let pet_label = window_label_for_slot(&toy.owner_instance_id);
                 if let Some(pet_win) = app.get_webview_window(&pet_label) {
-                    if let Ok(pet_pos) = pet_win.outer_position() {
-                        toy.home_x = pet_pos.x as f64;
+                    if let Some((px, _)) = nonblocking_window_pos(&*state.os_adapter, &pet_win) {
+                        toy.home_x = px as f64;
                     }
                 }
+                let dpr = if toy.dpr.is_finite() {
+                    toy.dpr.max(0.5)
+                } else {
+                    1.0
+                };
+                toy.dpr = dpr;
                 let speed = toy.vx.hypot(toy.vy);
-                if toy.grab_moved && speed > 150.0 * toy.dpr {
+                if toy.grab_moved && speed > 150.0 * dpr {
                     // Launch with the user's exact fling momentum (with gentle arc lift if thrown flat)
-                    let max_v = 1350.0 * toy.dpr;
-                    toy.vx = toy.vx.clamp(-max_v, max_v);
-                    toy.vy = toy.vy.min(-260.0 * toy.dpr).clamp(-1050.0 * toy.dpr, -260.0 * toy.dpr);
+                    let max_v = 1350.0 * dpr;
+                    toy.vx = safety::safe_clamp(toy.vx, -max_v, max_v);
+                    toy.vy = safety::safe_clamp(
+                        toy.vy.min(-260.0 * dpr),
+                        -1050.0 * dpr,
+                        -260.0 * dpr,
+                    );
                 } else {
                     // Simple click on the ready toy -> lively automatic throw across the desktop!
                     let mid_x = (toy.min_x + toy.max_x) * 0.5;
                     let dir = if toy.x >= mid_x { -1.0 } else { 1.0 };
                     let (jx, jy) = pseudo_jitter();
-                    toy.vx = dir * (600.0 + jx * 240.0) * toy.dpr;
-                    toy.vy = -(720.0 + jy * 160.0) * toy.dpr;
+                    toy.vx = dir * (600.0 + jx * 240.0) * dpr;
+                    toy.vy = -(720.0 + jy * 160.0) * dpr;
                 }
                 toy.phase = ToyPhase::Flying;
                 toy.bounces = 0;
@@ -1544,7 +1715,7 @@ fn finish_toy_grab(app: &AppHandle, state: &AppState) {
     };
 
     if let Some((owner_id, ev)) = launched {
-        let _ = app.emit("toy-state", &ev);
+        emit_toy_state(app, &ev);
         emit_pet_reaction(
             app,
             state,
@@ -1562,9 +1733,8 @@ fn grab_desktop_toy(app: AppHandle, state: State<AppState>) -> Result<(), String
     let Some(toy_win) = app.get_webview_window("toy") else {
         return Ok(());
     };
-    let cursor = toy_win
-        .cursor_position()
-        .map_err(|e| format!("Failed reading toy cursor: {e}"))?;
+    let (cursor_x, cursor_y) = nonblocking_cursor_pos(&*state.os_adapter, &toy_win)
+        .ok_or_else(|| "Failed reading toy cursor".to_string())?;
 
     let fast_click_launch = {
         let mut guard = state
@@ -1572,20 +1742,22 @@ fn grab_desktop_toy(app: AppHandle, state: State<AppState>) -> Result<(), String
             .lock()
             .map_err(|_| "Toy lock poisoned".to_string())?;
         if let Some(toy) = guard.as_mut() {
-            if toy.mode != DesktopPropMode::Toy {
+            if toy.mode != DesktopPropMode::Toy
+                || !matches!(toy.phase, ToyPhase::Ready | ToyPhase::Settled)
+            {
                 return Ok(());
             }
             toy.phase = ToyPhase::Grabbed;
             toy.vx = 0.0;
             toy.vy = 0.0;
             toy.ready_until = None;
-            toy.grab_start_x = cursor.x;
-            toy.grab_start_y = cursor.y;
+            toy.grab_start_x = cursor_x;
+            toy.grab_start_y = cursor_y;
             toy.grab_moved = false;
             toy.last_tick_at = Instant::now();
             toy.toy_last_ignore = Some(false);
             let _ = toy_win.set_ignore_cursor_events(false);
-            let _ = app.emit("toy-state", toy.to_event(true));
+            emit_toy_state(&app, &toy.to_event(true));
             state.os_adapter.is_primary_mouse_button_down() == Some(false)
         } else {
             false
@@ -1963,65 +2135,70 @@ fn spawn_background_loops(
             // (a) Active Smooth Cursor Drag
             let mut dragged_label: Option<String> = None;
             let mut release_drag = false;
-            let mut drag_motion_emit: Option<OverlayDragMotionEvent> = None;
+            let mut drag_motion_emit: Option<(String, OverlayDragMotionEvent)> = None;
             if let Ok(mut guard) = state.active_drag.lock() {
                 if let Some(drag) = guard.as_mut() {
                     dragged_label = Some(drag.label.clone());
                     if state.os_adapter.is_primary_mouse_button_down() == Some(false) {
                         release_drag = true;
                     } else if let Some(win) = app_hit.get_webview_window(&drag.label) {
-                        if let Ok(cursor) = win.cursor_position() {
+                        if let Some((cx, cy)) = nonblocking_cursor_pos(&*state.os_adapter, &win) {
                             let now = Instant::now();
-                            let dt = now
-                                .duration_since(drag.last_sample_at)
-                                .as_secs_f64()
-                                .clamp(0.004, 0.08);
+                            let dt = safety::safe_clamp(
+                                now.duration_since(drag.last_sample_at).as_secs_f64(),
+                                0.004,
+                                0.08,
+                            );
                             drag.last_sample_at = now;
 
                             if !drag.moved {
-                                let dist = (cursor.x - drag.start_cursor_x)
-                                    .hypot(cursor.y - drag.start_cursor_y);
+                                let dist = (cx - drag.start_cursor_x).hypot(cy - drag.start_cursor_y);
                                 if dist > 5.0 * drag.dpr {
                                     drag.moved = true;
-                                    drag_motion_emit = Some(OverlayDragMotionEvent {
-                                        instance_id: drag.instance_id.clone(),
-                                        dragging: true,
-                                        tilt_deg: 0.0,
-                                        lifted_high: false,
-                                    });
+                                    drag_motion_emit = Some((
+                                        drag.label.clone(),
+                                        OverlayDragMotionEvent {
+                                            instance_id: drag.instance_id.clone(),
+                                            dragging: true,
+                                            tilt_deg: 0.0,
+                                            lifted_high: false,
+                                        },
+                                    ));
                                 }
                             }
 
                             if drag.moved {
-                                let mut target_x = cursor.x - drag.offset_x;
-                                let mut target_y = cursor.y - drag.offset_y;
+                                let mut target_x = cx - drag.offset_x;
+                                let mut target_y = cy - drag.offset_y;
                                 let mut lifted_high = false;
 
                                 // Clamp sprite cleanly inside active monitor under cursor (allowing negative window Y so sprite reaches y=0!)
-                                if let Some((wa, dpr)) =
-                                    monitor_work_area_for_point(&win, cursor.x, cursor.y)
-                                {
+                                if let Some(wa) = monitor_work_area_for_point(&win, cx, cy, false) {
+                                    let dpr = wa.dpr.max(0.5);
                                     drag.dpr = dpr;
-                                    let min_x = wa.position.x as f64
-                                        - drag.sprite_left_logical * dpr;
-                                    let max_x = (wa.position.x + wa.size.width as i32) as f64
-                                        - drag.sprite_right_logical * dpr;
-                                    let min_y = wa.position.y as f64
-                                        - drag.sprite_top_logical * dpr;
-                                    let max_y = (wa.position.y + wa.size.height as i32) as f64
-                                        - drag.sprite_bottom_logical * dpr
-                                        + 8.0 * dpr;
-                                    target_x = target_x.clamp(min_x, max_x.max(min_x));
-                                    target_y = target_y.clamp(min_y, max_y.max(min_y));
+                                    let raw_min_x = wa.x - drag.sprite_left_logical * dpr;
+                                    let raw_max_x =
+                                        (wa.x + wa.width) - drag.sprite_right_logical * dpr;
+                                    let raw_min_y = wa.y - drag.sprite_top_logical * dpr;
+                                    let raw_max_y =
+                                        (wa.y + wa.height) - drag.sprite_bottom_logical * dpr
+                                            + 8.0 * dpr;
+                                    let (min_x, max_x) =
+                                        safety::safe_bounds_pair(raw_min_x, raw_max_x, raw_min_x);
+                                    let (min_y, max_y) =
+                                        safety::safe_bounds_pair(raw_min_y, raw_max_y, raw_max_y);
+                                    target_x = safety::safe_clamp(target_x, min_x, max_x);
+                                    target_y = safety::safe_clamp(target_y, min_y, max_y);
                                     lifted_high = target_y < max_y - 220.0 * dpr;
                                 }
 
                                 let dx = target_x - drag.last_x;
                                 let dy = target_y - drag.last_y;
                                 if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                                    let max_vel = 1150.0 * drag.dpr;
-                                    let inst_vx = (dx / dt).clamp(-max_vel, max_vel);
-                                    let inst_vy = (dy / dt).clamp(-max_vel, max_vel);
+                                    let dpr = drag.dpr.max(0.5);
+                                    let max_vel = 1150.0 * dpr;
+                                    let inst_vx = safety::safe_clamp(dx / dt, -max_vel, max_vel);
+                                    let inst_vy = safety::safe_clamp(dy / dt, -max_vel, max_vel);
                                     drag.vx = drag.vx * 0.55 + inst_vx * 0.45;
                                     drag.vy = drag.vy * 0.55 + inst_vy * 0.45;
                                     drag.last_x = target_x;
@@ -2039,14 +2216,22 @@ fn spawn_background_loops(
                                 }
 
                                 drag.motion_tick = drag.motion_tick.wrapping_add(1);
-                                if drag.motion_tick.is_multiple_of(2) {
-                                    let tilt_deg = (-(drag.vx / drag.dpr) / 48.0).clamp(-16.0, 16.0);
-                                    drag_motion_emit = Some(OverlayDragMotionEvent {
-                                        instance_id: drag.instance_id.clone(),
-                                        dragging: true,
-                                        tilt_deg,
-                                        lifted_high,
-                                    });
+                                if drag.motion_tick.is_multiple_of(3) {
+                                    let dpr = drag.dpr.max(0.5);
+                                    let tilt_deg = safety::safe_clamp(
+                                        -(drag.vx / dpr) / 48.0,
+                                        -16.0,
+                                        16.0,
+                                    );
+                                    drag_motion_emit = Some((
+                                        drag.label.clone(),
+                                        OverlayDragMotionEvent {
+                                            instance_id: drag.instance_id.clone(),
+                                            dragging: true,
+                                            tilt_deg,
+                                            lifted_high,
+                                        },
+                                    ));
                                 }
                             }
                         }
@@ -2055,8 +2240,8 @@ fn spawn_background_loops(
                     }
                 }
             }
-            if let Some(motion) = drag_motion_emit {
-                let _ = app_hit.emit("overlay-drag-motion", motion);
+            if let Some((target_label, motion)) = drag_motion_emit {
+                let _ = app_hit.emit_to(&target_label, "overlay-drag-motion", motion);
             }
             if release_drag {
                 finish_active_drag(&app_hit, &state, None);
@@ -2079,130 +2264,142 @@ fn spawn_background_loops(
                         *guard = None;
                     } else {
                         let now = Instant::now();
-                        let dt = now
-                            .duration_since(toy.last_tick_at)
-                            .as_secs_f64()
-                            .clamp(0.004, 0.05);
+                        let dt = safety::safe_clamp(
+                            now.duration_since(toy.last_tick_at).as_secs_f64(),
+                            0.004,
+                            0.05,
+                        );
                         toy.last_tick_at = now;
-                        let toy_half = (TOY_WINDOW_LOGICAL_SIZE * 0.5) * toy.dpr;
+                        let dpr = if toy.dpr.is_finite() {
+                            toy.dpr.max(0.5)
+                        } else {
+                            1.0
+                        };
+                        toy.dpr = dpr;
+                        let toy_half = (TOY_WINDOW_LOGICAL_SIZE * 0.5) * dpr;
+                        let mut settled_just_now = false;
 
                         match toy.phase {
                             ToyPhase::Flying | ToyPhase::Settled => {
-                                let gravity = match toy.mode {
-                                    DesktopPropMode::Toy => 1720.0,
-                                    DesktopPropMode::Food => 1650.0,
-                                };
-                                let restitution = match toy.mode {
-                                    DesktopPropMode::Toy => 0.62,
-                                    DesktopPropMode::Food => 0.40,
-                                };
-                                toy.vy =
-                                    (toy.vy + gravity * toy.dpr * dt).min(1600.0 * toy.dpr);
-                                toy.x += toy.vx * dt;
-                                toy.y += toy.vy * dt;
+                                let was_settled = toy.phase == ToyPhase::Settled;
+                                if !was_settled {
+                                    let gravity = match toy.mode {
+                                        DesktopPropMode::Toy => 1720.0,
+                                        DesktopPropMode::Food => 1650.0,
+                                    };
+                                    let restitution = match toy.mode {
+                                        DesktopPropMode::Toy => 0.62,
+                                        DesktopPropMode::Food => 0.40,
+                                    };
+                                    toy.vy = (toy.vy + gravity * dpr * dt).min(1600.0 * dpr);
+                                    toy.x += toy.vx * dt;
+                                    toy.y += toy.vy * dt;
 
-                                if toy.x <= toy.min_x {
-                                    toy.x = toy.min_x;
-                                    toy.vx = toy.vx.abs() * 0.72;
-                                } else if toy.x >= toy.max_x {
-                                    toy.x = toy.max_x;
-                                    toy.vx = -toy.vx.abs() * 0.72;
-                                }
-
-                                if toy.y <= toy.min_y {
-                                    toy.y = toy.min_y;
-                                    if toy.vy < 0.0 {
-                                        toy.vy = -toy.vy * 0.4;
+                                    if toy.x <= toy.min_x {
+                                        toy.x = toy.min_x;
+                                        toy.vx = toy.vx.abs() * 0.72;
+                                    } else if toy.x >= toy.max_x {
+                                        toy.x = toy.max_x;
+                                        toy.vx = -toy.vx.abs() * 0.72;
                                     }
-                                }
 
-                                if toy.y >= toy.floor_y {
-                                    toy.y = toy.floor_y;
-                                    if toy.vy.abs() > 140.0 * toy.dpr {
-                                        toy.bounces = toy.bounces.saturating_add(1);
-                                        toy.vy = -toy.vy.abs() * restitution;
-                                        toy.vx *= if toy.mode == DesktopPropMode::Food {
-                                            0.72
+                                    if toy.y <= toy.min_y {
+                                        toy.y = toy.min_y;
+                                        if toy.vy < 0.0 {
+                                            toy.vy = -toy.vy * 0.4;
+                                        }
+                                    }
+
+                                    if toy.y >= toy.floor_y {
+                                        toy.y = toy.floor_y;
+                                        if toy.vy.abs() > 140.0 * dpr {
+                                            toy.bounces = toy.bounces.saturating_add(1);
+                                            toy.vy = -toy.vy.abs() * restitution;
+                                            toy.vx *= if toy.mode == DesktopPropMode::Food {
+                                                0.72
+                                            } else {
+                                                0.87
+                                            };
                                         } else {
-                                            0.87
-                                        };
+                                            if toy.bounces == 0 {
+                                                toy.bounces = 1;
+                                            }
+                                            toy.vy = 0.0;
+                                            toy.vx *= if toy.mode == DesktopPropMode::Food {
+                                                0.82
+                                            } else {
+                                                0.91
+                                            };
+                                            if toy.vx.abs() < 16.0 * dpr {
+                                                toy.vx = 0.0;
+                                                toy.phase = ToyPhase::Settled;
+                                                settled_just_now = true;
+                                            }
+                                        }
+                                    }
+
+                                    let spin_factor = if toy.mode == DesktopPropMode::Food {
+                                        0.35
                                     } else {
-                                        if toy.bounces == 0 {
-                                            toy.bounces = 1;
-                                        }
-                                        toy.vy = 0.0;
-                                        toy.vx *= if toy.mode == DesktopPropMode::Food {
-                                            0.82
-                                        } else {
-                                            0.91
-                                        };
-                                        if toy.vx.abs() < 16.0 * toy.dpr {
-                                            toy.vx = 0.0;
-                                            toy.phase = ToyPhase::Settled;
-                                        }
+                                        0.85
+                                    };
+                                    toy.rotation = (toy.rotation + (toy.vx / dpr) * dt * spin_factor)
+                                        .rem_euclid(360.0);
+
+                                    if let Some(toy_win) = app_hit.get_webview_window("toy") {
+                                        let _ = toy_win.set_position(tauri::Position::Physical(
+                                            tauri::PhysicalPosition::new(
+                                                (toy.x - toy_half).round() as i32,
+                                                (toy.y - toy_half).round() as i32,
+                                            ),
+                                        ));
                                     }
-                                }
-
-                                let spin_factor = if toy.mode == DesktopPropMode::Food {
-                                    0.35
-                                } else {
-                                    0.85
-                                };
-                                toy.rotation = (toy.rotation + (toy.vx / toy.dpr) * dt * spin_factor)
-                                    .rem_euclid(360.0);
-
-                                if let Some(toy_win) = app_hit.get_webview_window("toy") {
-                                    let _ = toy_win.set_position(tauri::Position::Physical(
-                                        tauri::PhysicalPosition::new(
-                                            (toy.x - toy_half).round() as i32,
-                                            (toy.y - toy_half).round() as i32,
-                                        ),
-                                    ));
                                 }
                             }
                             ToyPhase::Carried => {
                                 let pet_label = window_label_for_slot(&toy.owner_instance_id);
                                 if let Some(pet_win) = app_hit.get_webview_window(&pet_label) {
-                                    if let Ok(pet_pos) = pet_win.outer_position() {
-                                        let facing_left = toy.home_x < pet_pos.x as f64;
+                                    if let Some((px, py)) =
+                                        nonblocking_window_pos(&*state.os_adapter, &pet_win)
+                                    {
+                                        let facing_left = toy.home_x < px as f64;
                                         let mouth_x = if facing_left {
-                                            pet_pos.x as f64 + 124.0 * toy.dpr
+                                            px as f64 + 124.0 * dpr
                                         } else {
-                                            pet_pos.x as f64 + 196.0 * toy.dpr
+                                            px as f64 + 196.0 * dpr
                                         };
-                                        let mouth_y = pet_pos.y as f64 + 278.0 * toy.dpr;
-                                        toy.x = mouth_x;
-                                        toy.y = mouth_y;
-                                        if let Some(toy_win) = app_hit.get_webview_window("toy") {
-                                            let _ = toy_win.set_position(
-                                                tauri::Position::Physical(
-                                                    tauri::PhysicalPosition::new(
-                                                        (toy.x - toy_half).round() as i32,
-                                                        (toy.y - toy_half).round() as i32,
+                                        let mouth_y = py as f64 + 278.0 * dpr;
+                                        if (mouth_x - toy.x).abs() > 0.5
+                                            || (mouth_y - toy.y).abs() > 0.5
+                                        {
+                                            toy.x = mouth_x;
+                                            toy.y = mouth_y;
+                                            if let Some(toy_win) = app_hit.get_webview_window("toy")
+                                            {
+                                                let _ = toy_win.set_position(
+                                                    tauri::Position::Physical(
+                                                        tauri::PhysicalPosition::new(
+                                                            (toy.x - toy_half).round() as i32,
+                                                            (toy.y - toy_half).round() as i32,
+                                                        ),
                                                     ),
-                                                ),
-                                            );
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
                             ToyPhase::Eating => {
-                                // Keep food resting neatly on the floor while pet munches it
-                                if let Some(toy_win) = app_hit.get_webview_window("toy") {
-                                    let _ = toy_win.set_position(tauri::Position::Physical(
-                                        tauri::PhysicalPosition::new(
-                                            (toy.x - toy_half).round() as i32,
-                                            (toy.y - toy_half).round() as i32,
-                                        ),
-                                    ));
-                                }
+                                // Stationary on floor while pet munches — zero window repositioning needed
                             }
                             ToyPhase::Ready => {
-                                // Only make the toy window interactive when cursor is right on the toy sprite!
+                                // Only make the toy window interactive when cursor is right on the toy sprite
                                 if let Some(toy_win) = app_hit.get_webview_window("toy") {
-                                    if let Ok(cursor) = toy_win.cursor_position() {
-                                        let dist = (cursor.x - toy.x).hypot(cursor.y - toy.y);
-                                        let want_ignore = dist > 34.0 * toy.dpr;
+                                    if let Some((cx, cy)) =
+                                        nonblocking_cursor_pos(&*state.os_adapter, &toy_win)
+                                    {
+                                        let dist = (cx - toy.x).hypot(cy - toy.y);
+                                        let want_ignore = dist > 34.0 * dpr;
                                         if toy.toy_last_ignore != Some(want_ignore)
                                             && toy_win.set_ignore_cursor_events(want_ignore).is_ok()
                                         {
@@ -2215,38 +2412,48 @@ fn spawn_background_loops(
                                 if state.os_adapter.is_primary_mouse_button_down() == Some(false) {
                                     release_grabbed_toy = true;
                                 } else if let Some(toy_win) = app_hit.get_webview_window("toy") {
-                                    if let Ok(cursor) = toy_win.cursor_position() {
+                                    if let Some((cx, cy)) =
+                                        nonblocking_cursor_pos(&*state.os_adapter, &toy_win)
+                                    {
                                         if !toy.grab_moved {
-                                            let d = (cursor.x - toy.grab_start_x)
-                                                .hypot(cursor.y - toy.grab_start_y);
-                                            if d > 6.0 * toy.dpr {
+                                            let d = (cx - toy.grab_start_x)
+                                                .hypot(cy - toy.grab_start_y);
+                                            if d > 6.0 * dpr {
                                                 toy.grab_moved = true;
                                             }
                                         }
-                                        let nx = cursor.x.clamp(toy.min_x, toy.max_x);
-                                        let ny = cursor.y.clamp(toy.min_y, toy.floor_y);
+                                        let nx = safety::safe_clamp(cx, toy.min_x, toy.max_x);
+                                        let ny = safety::safe_clamp(cy, toy.min_y, toy.floor_y);
                                         let dx = nx - toy.x;
                                         let dy = ny - toy.y;
-                                        let max_v = 1400.0 * toy.dpr;
-                                        let inst_vx = (dx / dt).clamp(-max_v, max_v);
-                                        let inst_vy = (dy / dt).clamp(-max_v, max_v);
+                                        let max_v = 1400.0 * dpr;
+                                        let inst_vx = safety::safe_clamp(dx / dt, -max_v, max_v);
+                                        let inst_vy = safety::safe_clamp(dy / dt, -max_v, max_v);
                                         toy.vx = toy.vx * 0.45 + inst_vx * 0.55;
                                         toy.vy = toy.vy * 0.45 + inst_vy * 0.55;
-                                        toy.x = nx;
-                                        toy.y = ny;
-                                        let _ = toy_win.set_position(tauri::Position::Physical(
-                                            tauri::PhysicalPosition::new(
-                                                (toy.x - toy_half).round() as i32,
-                                                (toy.y - toy_half).round() as i32,
-                                            ),
-                                        ));
+                                        if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                                            toy.x = nx;
+                                            toy.y = ny;
+                                            let _ = toy_win.set_position(tauri::Position::Physical(
+                                                tauri::PhysicalPosition::new(
+                                                    (toy.x - toy_half).round() as i32,
+                                                    (toy.y - toy_half).round() as i32,
+                                                ),
+                                            ));
+                                        }
                                     }
                                 }
                             }
                         }
 
                         toy.emit_counter = toy.emit_counter.wrapping_add(1);
-                        if toy.emit_counter.is_multiple_of(2) {
+                        let is_active_motion = matches!(
+                            toy.phase,
+                            ToyPhase::Flying | ToyPhase::Carried | ToyPhase::Grabbed
+                        );
+                        if settled_just_now
+                            || (is_active_motion && toy.emit_counter.is_multiple_of(3))
+                        {
                             toy_emit = Some(toy.to_event(true));
                         }
                     }
@@ -2259,9 +2466,9 @@ fn spawn_background_loops(
                     let _ = toy_win.set_ignore_cursor_events(true);
                     let _ = toy_win.hide();
                 }
-                let _ = app_hit.emit("toy-state", exp);
+                emit_toy_state(&app_hit, &exp);
             } else if let Some(ev) = toy_emit {
-                let _ = app_hit.emit("toy-state", ev);
+                emit_toy_state(&app_hit, &ev);
             }
 
             // (d) Reaction expiry check (~500ms cadence): return finished Celebrate/Walk reactions to Coding/Idle
@@ -2307,6 +2514,7 @@ fn spawn_background_loops(
             if !tick_count.is_multiple_of(2) {
                 continue;
             }
+            let shared_cursor = state.os_adapter.cursor_screen_pos();
             for (label, win) in app_hit.webview_windows() {
                 if label != "overlay" && !label.starts_with("overlay-") {
                     continue;
@@ -2314,9 +2522,9 @@ fn spawn_background_loops(
                 if dragged_label.as_deref() == Some(label.as_str()) {
                     continue;
                 }
-                if !win.is_visible().unwrap_or(false) {
+                let Some((wx, wy)) = nonblocking_window_pos(&*state.os_adapter, &win) else {
                     continue;
-                }
+                };
 
                 let instance_id = if label == "overlay" {
                     "primary"
@@ -2335,15 +2543,17 @@ fn spawn_background_loops(
                 let raw_inside = if force_interactive {
                     true
                 } else {
-                    let Ok(cursor) = win.cursor_position() else {
+                    let Some((cx, cy)) = shared_cursor
+                        .or_else(|| nonblocking_cursor_pos(&*state.os_adapter, &win))
+                    else {
                         continue;
                     };
-                    let Ok(pos) = win.inner_position().or_else(|_| win.outer_position()) else {
-                        continue;
-                    };
-                    let dpr = win.scale_factor().unwrap_or(1.0).max(0.5);
-                    let lx = (cursor.x - pos.x as f64) / dpr;
-                    let ly = (cursor.y - pos.y as f64) / dpr;
+                    let dpr = monitor_work_area_for_point(&win, wx as f64, wy as f64, false)
+                        .map(|m| m.dpr)
+                        .unwrap_or(1.0)
+                        .max(0.5);
+                    let lx = (cx - wx as f64) / dpr;
+                    let ly = (cy - wy as f64) / dpr;
 
                     // Generous 10px pad around visible interactive elements so moving into snack tray never flickers
                     if rects.is_empty() {
@@ -2382,7 +2592,7 @@ fn spawn_background_loops(
                         }
                     }
                     if prev_ignore == Some(false) && want_ignore {
-                        let _ = app_hit.emit("overlay-pointer-left", instance_id);
+                        let _ = app_hit.emit_to(&label, "overlay-pointer-left", instance_id);
                     }
                 }
             }
@@ -2393,6 +2603,7 @@ fn spawn_background_loops(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = config::default_app_data_dir();
+    safety::install_crash_panic_hook(&data_dir);
     let initial_config = config::load_config(&data_dir);
     let webhook_port = initial_config.webhook.port;
     let webhook_token = Arc::new(RwLock::new(initial_config.webhook.auth_token.clone()));
@@ -2428,6 +2639,7 @@ pub fn run() {
                     if event.state() == ShortcutState::Pressed {
                         if let Some(overlay) = app.get_webview_window("overlay") {
                             let _ = overlay.show();
+                            let _ = overlay.set_focusable(true);
                             let _ = overlay.set_ignore_cursor_events(false);
                             if let Some(state) = app.try_state::<AppState>() {
                                 if let Ok(mut map) = state.overlay_hit_regions.write() {
@@ -2438,7 +2650,7 @@ pub fn run() {
                             }
                             let _ = overlay.set_focus();
                         }
-                        let _ = app.emit("summon-quick-chat", ());
+                        let _ = app.emit_to("overlay", "summon-quick-chat", ());
                     }
                 })
                 .build(),
@@ -2463,11 +2675,13 @@ pub fn run() {
             if let Some(toy_win) = handle.get_webview_window("toy") {
                 let _ = toy_win.set_ignore_cursor_events(true);
                 let _ = toy_win.hide();
+                attach_pet_overlay_guards(&handle, &toy_win);
             }
 
             // Position primary overlay slightly above bottom-right taskbar so it lands smoothly with gravity
             if let Some(overlay) = handle.get_webview_window("overlay") {
                 let _ = overlay.set_ignore_cursor_events(true);
+                attach_pet_overlay_guards(&handle, &overlay);
                 if let Ok(Some(monitor)) = overlay.current_monitor() {
                     let wa = monitor.work_area();
                     let dpr = monitor.scale_factor();
@@ -2493,11 +2707,15 @@ pub fn run() {
                     let _ = hub.hide();
                 }
                 let hub_clone = hub.clone();
-                hub.on_window_event(move |ev| {
-                    if let WindowEvent::CloseRequested { api, .. } = ev {
+                hub.on_window_event(move |ev| match ev {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = hub_clone.hide();
                     }
+                    WindowEvent::Destroyed => {
+                        safety::invalidate_cached_hwnd("hub");
+                    }
+                    _ => {}
                 });
             }
 

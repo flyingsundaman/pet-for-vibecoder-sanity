@@ -43,4 +43,16 @@ impl OsPlatformAdapter for FallbackAdapter {
     fn is_primary_mouse_button_down(&self) -> Option<bool> {
         None
     }
+
+    fn cursor_screen_pos(&self) -> Option<(f64, f64)> {
+        None
+    }
+
+    fn window_screen_rect(&self, _hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    fn is_window_valid(&self, _hwnd: isize) -> bool {
+        false
+    }
 }

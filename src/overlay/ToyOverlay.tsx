@@ -280,7 +280,11 @@ export function ToyOverlay() {
         rotation: number;
       } | null,
     ) => {
-      if (!ev?.active) return;
+      if (!ev?.active) {
+        setPhase("flying");
+        setRotation(0);
+        return;
+      }
       setMode(ev.mode);
       setPhase(ev.phase);
       setRotation(ev.rotation);
@@ -304,10 +308,14 @@ export function ToyOverlay() {
       api.releaseDesktopToy().catch(() => {});
     };
     window.addEventListener("mouseup", handleRelease);
+    window.addEventListener("pointerup", handleRelease);
+    window.addEventListener("blur", handleRelease);
 
     return () => {
       unlisten?.();
       window.removeEventListener("mouseup", handleRelease);
+      window.removeEventListener("pointerup", handleRelease);
+      window.removeEventListener("blur", handleRelease);
     };
   }, []);
 

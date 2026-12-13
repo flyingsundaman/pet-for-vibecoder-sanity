@@ -732,11 +732,15 @@ pub fn compute_prop_can_catch(
 
 /// Gently caps drag release velocity so lifting upward never slams the pet into the top screen edge.
 pub fn clamp_drag_release_velocity(vx: f64, vy: f64, dpr: f64) -> (f64, f64) {
-    let scale = dpr.max(0.5);
+    let clean_dpr = if dpr.is_finite() { dpr } else { 1.0 };
+    let scale = crate::safety::safe_clamp(clean_dpr, 0.5, 6.0);
     let max_x = 1050.0 * scale;
     let min_up_y = -420.0 * scale;
     let max_down_y = 950.0 * scale;
-    (vx.clamp(-max_x, max_x), vy.clamp(min_up_y, max_down_y))
+    (
+        crate::safety::safe_clamp(vx, -max_x, max_x),
+        crate::safety::safe_clamp(vy, min_up_y, max_down_y),
+    )
 }
 
 #[cfg(test)]
@@ -818,6 +822,9 @@ mod tests {
         let (vx, vy) = clamp_drag_release_velocity(2400.0, -1400.0, 1.5);
         assert!((vx - 1575.0).abs() < 0.1);
         assert!((vy - (-630.0)).abs() < 0.1);
+
+        let (nx, ny) = clamp_drag_release_velocity(f64::NAN, f64::NEG_INFINITY, f64::NAN);
+        assert!(nx.is_finite() && ny.is_finite());
     }
 }
 

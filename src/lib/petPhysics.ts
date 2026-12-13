@@ -78,20 +78,32 @@ export function stepPetPhysics(
   dtSecs: number,
   rng: () => number = Math.random,
 ): PetPhysicsStepResult {
-  const dt = Math.min(Math.max(dtSecs, 0.001), 0.1);
-  const dpr = Math.max(bounds.scaleFactor || 1, 0.5);
-  const next: PetPhysicsBody = { ...prev };
+  const dt = Number.isFinite(dtSecs) ? Math.min(Math.max(dtSecs, 0.001), 0.1) : 0.033;
+  const rawDpr = Number.isFinite(bounds.scaleFactor) ? bounds.scaleFactor : 1;
+  const dpr = Math.max(rawDpr || 1, 0.5);
+  const minX = Number.isFinite(bounds.minX) ? bounds.minX : 0;
+  const maxX = Number.isFinite(bounds.maxX) ? Math.max(minX, bounds.maxX) : minX;
+  const minY = Number.isFinite(bounds.minY) ? bounds.minY : 0;
+  const floorY = Number.isFinite(bounds.floorY) ? Math.max(minY, bounds.floorY) : minY;
+
+  const next: PetPhysicsBody = {
+    ...prev,
+    x: Number.isFinite(prev.x) ? prev.x : minX,
+    y: Number.isFinite(prev.y) ? prev.y : floorY,
+    vx: Number.isFinite(prev.vx) ? prev.vx : 0,
+    vy: Number.isFinite(prev.vy) ? prev.vy : 0,
+  };
 
   // Keep X inside monitor horizontal bounds
-  if (next.x < bounds.minX) next.x = bounds.minX;
-  if (next.x > bounds.maxX) next.x = bounds.maxX;
+  if (next.x < minX) next.x = minX;
+  if (next.x > maxX) next.x = maxX;
 
   let falling = false;
   let landed = false;
 
   // 1. Vertical Gravity, Airborne Toss Momentum & Taskbar Landing Bounce
   if (opts.gravityEnabled) {
-    if (next.y < bounds.floorY - 0.5 || next.vy < 0) {
+    if (next.y < floorY - 0.5 || next.vy < 0) {
       next.grounded = false;
       falling = true;
       next.vy = Math.min(
@@ -104,20 +116,20 @@ export function stepPetPhysics(
       if (Math.abs(next.vx) > 2) {
         next.x += next.vx * dt;
         next.vx *= 0.985;
-        if (next.x <= bounds.minX) {
-          next.x = bounds.minX;
+        if (next.x <= minX) {
+          next.x = minX;
           next.vx = Math.abs(next.vx) * 0.48;
           next.facingLeft = false;
-        } else if (next.x >= bounds.maxX) {
-          next.x = bounds.maxX;
+        } else if (next.x >= maxX) {
+          next.x = maxX;
           next.vx = -Math.abs(next.vx) * 0.48;
           next.facingLeft = true;
         }
       }
 
-      if (next.y >= bounds.floorY) {
+      if (next.y >= floorY) {
         const impactSpeed = next.vy;
-        next.y = bounds.floorY;
+        next.y = floorY;
         if (impactSpeed > BOUNCE_MIN_IMPACT_LOGICAL * dpr) {
           // Cute damped landing bounce + touchdown squash trigger
           next.vy = -impactSpeed * BOUNCE_RESTITUTION;
@@ -135,7 +147,7 @@ export function stepPetPhysics(
         }
       }
     } else {
-      next.y = bounds.floorY;
+      next.y = floorY;
       next.vy = 0;
       next.grounded = true;
     }
@@ -146,8 +158,8 @@ export function stepPetPhysics(
   }
 
   // Clamp top ceiling (supports negative minY matching transparent headroom above sprite)
-  if (next.y < bounds.minY) {
-    next.y = bounds.minY;
+  if (next.y < minY) {
+    next.y = minY;
     if (next.vy < 0) next.vy = 0;
   }
 
@@ -156,10 +168,10 @@ export function stepPetPhysics(
   let arrivedAtChaseTarget = false;
 
   if (opts.chaseTarget && next.grounded) {
-    const clampedTarget = Math.min(
-      Math.max(opts.chaseTarget.targetX, bounds.minX),
-      bounds.maxX,
-    );
+    const safeTargetX = Number.isFinite(opts.chaseTarget.targetX)
+      ? opts.chaseTarget.targetX
+      : next.x;
+    const clampedTarget = Math.min(Math.max(safeTargetX, minX), maxX);
     const delta = clampedTarget - next.x;
     const tol = (opts.chaseTarget.stopToleranceLogical ?? 14) * dpr;
     if (Math.abs(delta) <= tol) {
@@ -184,9 +196,9 @@ export function stepPetPhysics(
         next.modeTimerSecs = 2.5 + rng() * 3.8;
         // Prefer walking away from nearby screen edge
         const margin = 90 * dpr;
-        if (next.x <= bounds.minX + margin) {
+        if (next.x <= minX + margin) {
           next.facingLeft = false;
-        } else if (next.x >= bounds.maxX - margin) {
+        } else if (next.x >= maxX - margin) {
           next.facingLeft = true;
         } else {
           next.facingLeft = rng() < 0.5;
@@ -204,12 +216,12 @@ export function stepPetPhysics(
       next.x += next.vx * dt;
       walking = true;
 
-      if (next.x <= bounds.minX) {
-        next.x = bounds.minX;
+      if (next.x <= minX) {
+        next.x = minX;
         next.facingLeft = false;
         next.vx = speed;
-      } else if (next.x >= bounds.maxX) {
-        next.x = bounds.maxX;
+      } else if (next.x >= maxX) {
+        next.x = maxX;
         next.facingLeft = true;
         next.vx = -speed;
       }
