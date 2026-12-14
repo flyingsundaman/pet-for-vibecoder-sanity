@@ -24,6 +24,8 @@ import {
 } from "lucide-react";
 import {
   createInitialPhysicsBody,
+  isFastPhysicsActive,
+  shouldStepOverlayPhysics,
   stepPetPhysics,
   type ChaseTarget,
   type DesktopBounds,
@@ -133,6 +135,7 @@ export function OverlayApp() {
   const bodyRef = useRef<PetPhysicsBody | null>(null);
   const boundsRef = useRef<DesktopBounds | null>(null);
   const refreshBoundsRef = useRef<(() => Promise<void>) | null>(null);
+  const wakePhysicsRef = useRef<((forceImmediate?: boolean) => void) | null>(null);
   const toyRef = useRef<DesktopToyEvent | null>(null);
   const fetchStageRef = useRef<"idle" | "chasing" | "returning" | "eating">("idle");
   const fetchReturnStartedAtRef = useRef(0);
@@ -282,6 +285,7 @@ export function OverlayApp() {
         isEating ||
         busyOrAsleep,
     };
+    wakePhysicsRef.current?.(false);
   }, [
     config?.gravityEnabled,
     config?.roamingEnabled,
@@ -423,6 +427,7 @@ export function OverlayApp() {
             setIsChasing(true);
             setIsEating(false);
           }
+          wakePhysicsRef.current?.(true);
         } else if (ev.phase === "carried") {
           if (fetchStageRef.current !== "returning") {
             fetchStageRef.current = "returning";
@@ -430,6 +435,7 @@ export function OverlayApp() {
             setIsChasing(true);
             setIsEating(false);
           }
+          wakePhysicsRef.current?.(true);
         } else if (ev.phase === "eating") {
           fetchStageRef.current = "eating";
           setIsChasing(false);
@@ -467,9 +473,13 @@ export function OverlayApp() {
     let active = true;
     let unlistenDragEnd: (() => void) | undefined;
     let unlistenDragMotion: (() => void) | undefined;
-    let tickInFlight = false;
+    let posInFlight = false;
+    let pendingPos: { x: number; y: number } | null = null;
+    let rafId = 0;
+    let timerId = 0;
     let lastTickMs = performance.now();
-    let monitorRefreshCounter = 0;
+    let lastMonitorRefreshMs = performance.now();
+    let monitorRefreshing = false;
 
     const refreshMonitorBounds = async () => {
       try {
@@ -502,125 +512,133 @@ export function OverlayApp() {
     };
     refreshBoundsRef.current = refreshMonitorBounds;
 
-    const init = async () => {
-      await refreshMonitorBounds();
-      try {
-        const pos = await win.outerPosition();
-        if (!active) return;
-        const floorY = boundsRef.current?.floorY ?? pos.y;
-        const grounded = pos.y >= floorY - 2;
-        bodyRef.current = createInitialPhysicsBody(pos.x, pos.y, grounded);
-        setFacingLeft(bodyRef.current.facingLeft);
-      } catch {
-        // Ignore if window closed during init
-      }
-    };
-
-    init();
-
-    api
-      .onOverlayDragMotion((ev) => {
-        if (ev.instanceId !== instanceId || !active) return;
-        if (ev.dragging) {
-          closeMenu();
-          setIsDragging(true);
-          setDragTiltDeg(ev.tiltDeg);
-          setLiftedHigh(ev.liftedHigh);
-        } else {
-          setIsDragging(false);
-          setDragTiltDeg(0);
-          setLiftedHigh(false);
-        }
-      })
-      .then((fn) => {
-        if (active) unlistenDragMotion = fn;
-        else fn();
-      })
-      .catch(() => {});
-
-    api
-      .onOverlayDragEnded((ev) => {
-        if (ev.instanceId !== instanceId || !active) return;
-        const endedSeq = dragSeqRef.current;
-        setIsDragging(false);
-        setDragTiltDeg(0);
-        setLiftedHigh(false);
-
-        const floorY = boundsRef.current?.floorY ?? ev.y;
-        const stayedGrounded = !ev.moved && ev.y >= floorY - 4;
-        bodyRef.current = {
-          ...(bodyRef.current ?? createInitialPhysicsBody(ev.x, ev.y, stayedGrounded)),
-          x: ev.x,
-          y: ev.y,
-          vx: ev.moved ? ev.vx : 0,
-          vy: ev.moved ? ev.vy : 0,
-          grounded: stayedGrounded,
-          mode: "rest",
-          modeTimerSecs: 2.2,
-        };
-        draggingRef.current = false;
-        syncHitRects(false);
-
-        // Refresh monitor bounds in the background without racing any subsequent fast drag!
-        void refreshMonitorBounds().then(() => {
-          if (!active || dragSeqRef.current !== endedSeq || draggingRef.current) return;
-          const nextFloorY = boundsRef.current?.floorY;
-          if (bodyRef.current && nextFloorY !== undefined && bodyRef.current.y >= nextFloorY - 4) {
-            bodyRef.current.y = nextFloorY;
-            bodyRef.current.grounded = true;
+    function flushWindowPosition() {
+      if (posInFlight || !pendingPos || !active || draggingRef.current) return;
+      const nextPos = pendingPos;
+      pendingPos = null;
+      posInFlight = true;
+      win
+        .setPosition(new PhysicalPosition(nextPos.x, nextPos.y))
+        .catch(() => {
+          // Ignore if window hidden or closing
+        })
+        .finally(() => {
+          posInFlight = false;
+          if (pendingPos && active && !draggingRef.current) {
+            flushWindowPosition();
           }
         });
+    }
 
-        // Single-click (without drag or recent double-click) = instant tactile pet squish & hearts!
-        // Delayed 210ms so double-clicking for Quick Chat cleanly cancels the pat.
-        if (!ev.moved && Date.now() - lastDoubleClickAtRef.current >= 450) {
-          if (clickPatTimer.current) window.clearTimeout(clickPatTimer.current);
-          clickPatTimer.current = window.setTimeout(() => {
-            clickPatTimer.current = null;
-            if (Date.now() - lastDoubleClickAtRef.current < 450) return;
-            triggerPatAction();
-          }, 210);
-        }
-      })
-      .then((fn) => {
-        if (active) unlistenDragEnd = fn;
-        else fn();
-      })
-      .catch(() => {});
+    function clearScheduled() {
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    }
 
-    const intervalId = window.setInterval(async () => {
-      if (
-        !active ||
-        tickInFlight ||
-        draggingRef.current ||
-        (typeof document !== "undefined" && document.hidden)
-      ) {
+    function scheduleNext() {
+      if (!active || (typeof document !== "undefined" && document.hidden)) {
         return;
       }
-      const now = performance.now();
-      const dt = Math.min((now - lastTickMs) / 1000, 0.08);
-      lastTickMs = now;
+      if (rafId || timerId) return;
 
-      monitorRefreshCounter += 1;
-      if (monitorRefreshCounter >= 180) {
-        monitorRefreshCounter = 0;
-        await refreshMonitorBounds();
+      const b = bodyRef.current;
+      const bounds = boundsRef.current;
+      if (!b || !bounds || draggingRef.current) {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          scheduleNext();
+        }, 100);
+        return;
       }
 
-      if (!bodyRef.current || !boundsRef.current || draggingRef.current) return;
+      const physCfg = physicsCfgRef.current;
+      const stage = fetchStageRef.current;
+      if (isFastPhysicsActive(b, bounds, physCfg, stage)) {
+        rafId = window.requestAnimationFrame((ts) => {
+          rafId = 0;
+          stepTick(ts, true);
+        });
+      } else if (
+        shouldStepOverlayPhysics(
+          b,
+          bounds,
+          physCfg,
+          stage,
+          Boolean(toyRef.current?.active),
+        )
+      ) {
+        const delay = b.mode === "walk" ? 33 : 100;
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          stepTick(performance.now(), false);
+        }, delay);
+      } else {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          stepTick(performance.now(), false);
+        }, 250);
+      }
+    }
+
+    function wakeLoop(forceImmediate = false) {
+      if (!active || (typeof document !== "undefined" && document.hidden)) {
+        return;
+      }
+      if (!forceImmediate && rafId) return;
+      clearScheduled();
+      const now = performance.now();
+      if (now - lastTickMs > 120) {
+        lastTickMs = now - 16;
+      }
+      scheduleNext();
+    }
+    wakePhysicsRef.current = wakeLoop;
+
+    function stepTick(now: number, fromRaf: boolean) {
+      if (!active || (typeof document !== "undefined" && document.hidden)) {
+        return;
+      }
+      // Pace 120Hz/144Hz monitors cleanly at ~60Hz during gravity/chase
+      if (fromRaf && now - lastTickMs < 13.5) {
+        scheduleNext();
+        return;
+      }
+
+      const dt = Math.min(Math.max((now - lastTickMs) / 1000, 0.004), 0.08);
+      lastTickMs = now;
+
+      if (!monitorRefreshing && now - lastMonitorRefreshMs >= 6000) {
+        monitorRefreshing = true;
+        lastMonitorRefreshMs = now;
+        void refreshMonitorBounds().finally(() => {
+          monitorRefreshing = false;
+        });
+      }
+
+      if (!bodyRef.current || !boundsRef.current || draggingRef.current) {
+        scheduleNext();
+        return;
+      }
 
       const physCfg = physicsCfgRef.current;
       const toy = toyRef.current;
       const stage = fetchStageRef.current;
       if (
-        (physCfg.paused ||
-          (!physCfg.roamingEnabled &&
-            bodyRef.current.grounded &&
-            Math.abs(bodyRef.current.vx) < 0.5 &&
-            Math.abs(bodyRef.current.vy) < 0.5)) &&
-        stage === "idle" &&
-        !(toy && toy.active)
+        !shouldStepOverlayPhysics(
+          bodyRef.current,
+          boundsRef.current,
+          physCfg,
+          stage,
+          Boolean(toy && toy.active),
+        )
       ) {
+        scheduleNext();
         return;
       }
 
@@ -717,18 +735,116 @@ export function OverlayApp() {
       }
 
       if (step.moved && !draggingRef.current) {
-        tickInFlight = true;
-        const targetX = Math.round(step.body.x);
-        const targetY = Math.round(step.body.y);
-        try {
-          await win.setPosition(new PhysicalPosition(targetX, targetY));
-        } catch {
-          // Ignore if window hidden or closing
-        } finally {
-          tickInFlight = false;
-        }
+        pendingPos = {
+          x: Math.round(step.body.x),
+          y: Math.round(step.body.y),
+        };
+        flushWindowPosition();
       }
-    }, 33);
+
+      scheduleNext();
+    }
+
+    const init = async () => {
+      await refreshMonitorBounds();
+      try {
+        const pos = await win.outerPosition();
+        if (!active) return;
+        const floorY = boundsRef.current?.floorY ?? pos.y;
+        const grounded = pos.y >= floorY - 2;
+        bodyRef.current = createInitialPhysicsBody(pos.x, pos.y, grounded);
+        setFacingLeft(bodyRef.current.facingLeft);
+        wakeLoop(true);
+      } catch {
+        // Ignore if window closed during init
+      }
+    };
+
+    init();
+
+    api
+      .onOverlayDragMotion((ev) => {
+        if (ev.instanceId !== instanceId || !active) return;
+        if (ev.dragging) {
+          closeMenu();
+          setIsDragging(true);
+          setDragTiltDeg(ev.tiltDeg);
+          setLiftedHigh(ev.liftedHigh);
+        } else {
+          setIsDragging(false);
+          setDragTiltDeg(0);
+          setLiftedHigh(false);
+        }
+      })
+      .then((fn) => {
+        if (active) unlistenDragMotion = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    api
+      .onOverlayDragEnded((ev) => {
+        if (ev.instanceId !== instanceId || !active) return;
+        const endedSeq = dragSeqRef.current;
+        setIsDragging(false);
+        setDragTiltDeg(0);
+        setLiftedHigh(false);
+        pendingPos = null;
+
+        const floorY = boundsRef.current?.floorY ?? ev.y;
+        const stayedGrounded = !ev.moved && ev.y >= floorY - 4;
+        bodyRef.current = {
+          ...(bodyRef.current ?? createInitialPhysicsBody(ev.x, ev.y, stayedGrounded)),
+          x: ev.x,
+          y: ev.y,
+          vx: ev.moved ? ev.vx : 0,
+          vy: ev.moved ? ev.vy : 0,
+          grounded: stayedGrounded,
+          mode: "rest",
+          modeTimerSecs: 2.2,
+        };
+        draggingRef.current = false;
+        syncHitRects(false);
+        wakeLoop(true);
+
+        // Refresh monitor bounds in the background without racing any subsequent fast drag!
+        void refreshMonitorBounds().then(() => {
+          if (!active || dragSeqRef.current !== endedSeq || draggingRef.current) return;
+          const nextFloorY = boundsRef.current?.floorY;
+          if (bodyRef.current && nextFloorY !== undefined && bodyRef.current.y >= nextFloorY - 4) {
+            bodyRef.current.y = nextFloorY;
+            bodyRef.current.grounded = true;
+          }
+        });
+
+        // Single-click (without drag or recent double-click) = instant tactile pet squish & hearts!
+        // Delayed 210ms so double-clicking for Quick Chat cleanly cancels the pat.
+        if (!ev.moved && Date.now() - lastDoubleClickAtRef.current >= 450) {
+          if (clickPatTimer.current) window.clearTimeout(clickPatTimer.current);
+          clickPatTimer.current = window.setTimeout(() => {
+            clickPatTimer.current = null;
+            if (Date.now() - lastDoubleClickAtRef.current < 450) return;
+            triggerPatAction();
+          }, 210);
+        }
+      })
+      .then((fn) => {
+        if (active) unlistenDragEnd = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    const handleVisibilityChange = () => {
+      if (!active) return;
+      if (document.hidden) {
+        clearScheduled();
+      } else {
+        wakeLoop(true);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
 
     const handleReleaseDrag = () => {
       if (draggingRef.current) {
@@ -743,7 +859,11 @@ export function OverlayApp() {
     return () => {
       active = false;
       refreshBoundsRef.current = null;
-      window.clearInterval(intervalId);
+      wakePhysicsRef.current = null;
+      clearScheduled();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
       window.removeEventListener("mouseup", handleReleaseDrag);
       unlistenDragEnd?.();
       unlistenDragMotion?.();

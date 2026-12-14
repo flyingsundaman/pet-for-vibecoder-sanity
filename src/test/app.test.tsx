@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   createInitialPhysicsBody,
+  isFastPhysicsActive,
+  shouldStepOverlayPhysics,
   stepPetPhysics,
   type DesktopBounds,
 } from "../lib/petPhysics";
@@ -668,12 +670,12 @@ describe("WebView2 resource & GPU efficiency regressions", () => {
   it("hydrates cached background update info when lazy Control Hub reopens", async () => {
     const cfgSpy = vi.spyOn(api, "getConfig").mockResolvedValue(MOCK_CONFIG);
     const cachedSpy = vi.spyOn(api, "getCachedUpdateInfo").mockResolvedValue({
-      currentVersion: "0.5.3",
-      latestVersion: "0.5.4",
+      currentVersion: "0.5.4",
+      latestVersion: "0.5.5",
       updateAvailable: true,
       releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
-      releaseNotes: "Memory optimization",
-      assetName: "VibePet_0.5.4_x64-setup.exe",
+      releaseNotes: "Smooth 60Hz gravity + Low-RAM",
+      assetName: "VibePet_0.5.5_x64-setup.exe",
       downloadUrl: "https://example.invalid/setup.exe",
       assetSizeBytes: 1024,
       expectedSha256: null,
@@ -682,11 +684,58 @@ describe("WebView2 resource & GPU efficiency regressions", () => {
 
     render(<HubApp />);
     expect(
-      await screen.findByRole("button", { name: /Update v0\.5\.4/i }),
+      await screen.findByRole("button", { name: /Update v0\.5\.5/i }),
     ).toBeInTheDocument();
 
     cachedSpy.mockRestore();
     cfgSpy.mockRestore();
+  });
+
+  it("keeps airborne gravity active at 60Hz even when paused by hover/menu or Auto-Walk OFF", () => {
+    const bounds: DesktopBounds = {
+      minX: 0,
+      maxX: 1600,
+      minY: -200,
+      floorY: 700,
+      scaleFactor: 1,
+    };
+    const airborne = createInitialPhysicsBody(400, 120, false, () => 0.5);
+
+    expect(
+      shouldStepOverlayPhysics(
+        airborne,
+        bounds,
+        { gravityEnabled: true, roamingEnabled: true, paused: true },
+        "idle",
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isFastPhysicsActive(airborne, bounds, { gravityEnabled: true }, "idle"),
+    ).toBe(true);
+
+    const groundedIdle = createInitialPhysicsBody(400, 700, true, () => 0.5);
+    expect(
+      shouldStepOverlayPhysics(
+        groundedIdle,
+        bounds,
+        { gravityEnabled: true, roamingEnabled: true, paused: true },
+        "idle",
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      shouldStepOverlayPhysics(
+        groundedIdle,
+        bounds,
+        { gravityEnabled: true, roamingEnabled: false, paused: false },
+        "idle",
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isFastPhysicsActive(groundedIdle, bounds, { gravityEnabled: true }, "idle"),
+    ).toBe(false);
   });
 });
 

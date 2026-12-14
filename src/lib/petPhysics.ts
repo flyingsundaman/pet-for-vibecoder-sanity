@@ -244,3 +244,54 @@ export function stepPetPhysics(
 
   return { body: next, moved, walking, falling, landed, arrivedAtChaseTarget };
 }
+
+/**
+ * Determines whether the overlay physics loop needs to step this tick.
+ * Airborne gravity and active velocity NEVER pause just because the cursor
+ * hovers over the pet, the quick menu is open, or Auto-Walk is turned off.
+ */
+export function shouldStepOverlayPhysics(
+  body: PetPhysicsBody,
+  bounds: DesktopBounds,
+  opts: Pick<PetPhysicsOptions, "gravityEnabled" | "roamingEnabled" | "paused">,
+  fetchStage: "idle" | "chasing" | "returning" | "eating",
+  toyActive: boolean,
+): boolean {
+  if (fetchStage !== "idle" || toyActive) {
+    return true;
+  }
+
+  const airborneOrMoving =
+    !body.grounded ||
+    Math.abs(body.vx) >= 0.5 ||
+    Math.abs(body.vy) >= 0.5 ||
+    (opts.gravityEnabled && bounds.floorY - body.y > 1.5);
+
+  if (airborneOrMoving) {
+    return true;
+  }
+
+  return opts.roamingEnabled && !opts.paused;
+}
+
+/**
+ * True during falling, bouncing, tossed flight, or fetch sprints where 60Hz RAF pacing applies.
+ */
+export function isFastPhysicsActive(
+  body: PetPhysicsBody,
+  bounds: DesktopBounds,
+  opts: Pick<PetPhysicsOptions, "gravityEnabled">,
+  fetchStage: "idle" | "chasing" | "returning" | "eating",
+): boolean {
+  if (fetchStage === "chasing" || fetchStage === "returning") {
+    return true;
+  }
+
+  return (
+    !body.grounded ||
+    Math.abs(body.vx) >= 0.5 ||
+    Math.abs(body.vy) >= 0.5 ||
+    (opts.gravityEnabled && bounds.floorY - body.y > 1.5)
+  );
+}
+

@@ -39,29 +39,6 @@ const TOY_WINDOW_LOGICAL_SIZE: f64 = 84.0;
 const TOY_IDLE_DESTROY_SECS: u64 = 45;
 pub const SHARED_WEBVIEW2_BROWSER_ARGS: &str = "--process-per-site --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter";
 
-#[cfg(target_os = "windows")]
-fn apply_low_memory_profile(win: &tauri::WebviewWindow) {
-    let _ = win.with_webview(|webview| {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, ICoreWebView2_19,
-        };
-        use windows_core::Interface;
-
-        let controller = webview.controller();
-        unsafe {
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                    let _ =
-                        wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(1));
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_low_memory_profile(_win: &tauri::WebviewWindow) {}
-
 fn hide_toy_window_and_mark_idle(app: &AppHandle, state: Option<&AppState>) {
     if let Some(toy_win) = app.get_webview_window("toy") {
         let _ = toy_win.set_ignore_cursor_events(true);
@@ -320,7 +297,6 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
         if let Ok(win) = builder.build() {
             let _ = win.set_ignore_cursor_events(true);
             attach_pet_overlay_guards(app, &win);
-            apply_low_memory_profile(&win);
             if let Some((wa, dpr)) = monitor_metrics {
                 let win_w = (320.0 * dpr) as i32;
                 let win_h = (340.0 * dpr) as i32;
@@ -905,7 +881,6 @@ fn open_hub_internal(app: &AppHandle, check_updates: bool) {
         .additional_browser_args(SHARED_WEBVIEW2_BROWSER_ARGS);
 
     if let Ok(hub) = builder.build() {
-        apply_low_memory_profile(&hub);
         hub.on_window_event(|ev| {
             if let WindowEvent::Destroyed = ev {
                 safety::invalidate_cached_hwnd("hub");
@@ -1392,7 +1367,6 @@ fn ensure_toy_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         .build()
         .map_err(|e| format!("Failed creating desktop toy window: {e}"))?;
     attach_pet_overlay_guards(app, &win);
-    apply_low_memory_profile(&win);
     Ok(win)
 }
 
@@ -2807,7 +2781,6 @@ pub fn run() {
             if let Some(overlay) = handle.get_webview_window("overlay") {
                 let _ = overlay.set_ignore_cursor_events(true);
                 attach_pet_overlay_guards(&handle, &overlay);
-                apply_low_memory_profile(&overlay);
                 if let Ok(Some(monitor)) = overlay.current_monitor() {
                     let wa = monitor.work_area();
                     let dpr = monitor.scale_factor();
