@@ -306,4 +306,16 @@ export interface OverlayDragMotionEvent {
   liftedHigh: boolean;
 }
 
+export interface PetMotionStateEvent {
+  instanceId: string;
+  walking: boolean;
+  facingLeft: boolean;
+  falling: boolean;
+  landed: boolean;
+  chasing: boolean;
+  eating: boolean;
+  burstText?: string | null;
+  squish?: boolean;
+}
+
 

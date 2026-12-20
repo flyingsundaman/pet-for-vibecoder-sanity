@@ -670,12 +670,12 @@ describe("WebView2 resource & GPU efficiency regressions", () => {
   it("hydrates cached background update info when lazy Control Hub reopens", async () => {
     const cfgSpy = vi.spyOn(api, "getConfig").mockResolvedValue(MOCK_CONFIG);
     const cachedSpy = vi.spyOn(api, "getCachedUpdateInfo").mockResolvedValue({
-      currentVersion: "0.5.4",
-      latestVersion: "0.5.5",
+      currentVersion: "0.5.5",
+      latestVersion: "0.5.6",
       updateAvailable: true,
       releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
-      releaseNotes: "Smooth 60Hz gravity + Low-RAM",
-      assetName: "VibePet_0.5.5_x64-setup.exe",
+      releaseNotes: "Native Rust 60Hz gravity + Antigravity hooks",
+      assetName: "VibePet_0.5.6_x64-setup.exe",
       downloadUrl: "https://example.invalid/setup.exe",
       assetSizeBytes: 1024,
       expectedSha256: null,
@@ -684,7 +684,7 @@ describe("WebView2 resource & GPU efficiency regressions", () => {
 
     render(<HubApp />);
     expect(
-      await screen.findByRole("button", { name: /Update v0\.5\.5/i }),
+      await screen.findByRole("button", { name: /Update v0\.5\.6/i }),
     ).toBeInTheDocument();
 
     cachedSpy.mockRestore();

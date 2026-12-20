@@ -710,6 +710,20 @@ pub struct OverlayDragMotionEvent {
     pub lifted_high: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PetMotionStateEvent {
+    pub instance_id: String,
+    pub walking: bool,
+    pub facing_left: bool,
+    pub falling: bool,
+    pub landed: bool,
+    pub chasing: bool,
+    pub eating: bool,
+    pub burst_text: Option<String>,
+    pub squish: bool,
+}
+
 /// Prevents the frame-0 instant-catch bug by requiring a real visible flight + floor bounce before catch/eat.
 pub fn compute_prop_can_catch(
     mode: DesktopPropMode,

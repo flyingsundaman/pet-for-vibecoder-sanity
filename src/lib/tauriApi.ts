@@ -15,6 +15,7 @@ import type {
   OverlayHitRect,
   PetCareState,
   PetManifest,
+  PetMotionStateEvent,
   PetRuntimeStatus,
   PetState,
   PetSummary,
@@ -301,7 +302,7 @@ const BROWSER_INTEGRATIONS: IntegrationStatus[] = [
     id: "antigravity",
     name: "Google Antigravity (IDE & CLI)",
     category: "IDE + Agent",
-    description: "Binds Antigravity.exe + lifecycle hooks in ~/.gemini/config/hooks.json.",
+    description: "Binds Antigravity.exe + native hooks (PreInvocation, PreToolUse ask_question, Stop) in ~/.gemini/config/hooks.json.",
     detected: true,
     connected: false,
     configPath: "~/.gemini/config/hooks.json",
@@ -740,7 +741,7 @@ export const api = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriRuntime()) return "0.5.4";
+    if (!isTauriRuntime()) return "0.5.5";
     return invoke<string>("get_app_version");
   },
 
@@ -752,8 +753,8 @@ export const api = {
   async checkForUpdates(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        currentVersion: "0.5.4",
-        latestVersion: "0.5.4",
+        currentVersion: "0.5.5",
+        latestVersion: "0.5.5",
         updateAvailable: false,
         releaseUrl: "https://github.com/flyingsundaman/pet-for-vibecoder-sanity/releases/latest",
         releaseNotes: "",
@@ -812,6 +813,16 @@ export const api = {
   async onToyState(cb: (ev: DesktopToyEvent) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<DesktopToyEvent>("toy-state", (e) => cb(e.payload));
+  },
+
+  async setPetMotionPaused(instanceId: string, paused: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("set_pet_motion_paused", { instanceId, paused });
+  },
+
+  async onPetMotionState(cb: (ev: PetMotionStateEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PetMotionStateEvent>("pet-motion-state", (e) => cb(e.payload));
   },
 
   async onUpdateAvailable(cb: (info: UpdateInfo) => void): Promise<UnlistenFn> {

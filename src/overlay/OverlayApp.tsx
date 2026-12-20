@@ -6,11 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  currentMonitor,
-  getCurrentWindow,
-  PhysicalPosition,
-} from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Gamepad2,
   Heart,
@@ -22,22 +18,12 @@ import {
   Utensils,
   X,
 } from "lucide-react";
-import {
-  createInitialPhysicsBody,
-  isFastPhysicsActive,
-  shouldStepOverlayPhysics,
-  stepPetPhysics,
-  type ChaseTarget,
-  type DesktopBounds,
-  type PetPhysicsBody,
-} from "../lib/petPhysics";
 import { playGentleChime } from "../lib/sound";
 import { api, isTauriRuntime, toyKindForPet } from "../lib/tauriApi";
 import type {
   ActivePetSlot,
   AppConfig,
   ChatMessage,
-  DesktopToyEvent,
   OverlayHitRect,
   PetCareState,
   PetRuntimeStatus,
@@ -127,23 +113,9 @@ export function OverlayApp() {
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const quickChatRef = useRef<HTMLDivElement | null>(null);
 
-  // Physics, drag, and fetch/eat choreography refs (kept out of React render cycle for 0-jank motion)
+  // Drag tracking refs (kept out of React render cycle for 0-jank motion)
   const draggingRef = useRef(false);
-  const dragSeqRef = useRef(0);
   const lastDoubleClickAtRef = useRef(0);
-  const windowHalfWidthRef = useRef(160);
-  const bodyRef = useRef<PetPhysicsBody | null>(null);
-  const boundsRef = useRef<DesktopBounds | null>(null);
-  const refreshBoundsRef = useRef<(() => Promise<void>) | null>(null);
-  const wakePhysicsRef = useRef<((forceImmediate?: boolean) => void) | null>(null);
-  const toyRef = useRef<DesktopToyEvent | null>(null);
-  const fetchStageRef = useRef<"idle" | "chasing" | "returning" | "eating">("idle");
-  const fetchReturnStartedAtRef = useRef(0);
-  const physicsCfgRef = useRef({
-    gravityEnabled: true,
-    roamingEnabled: true,
-    paused: false,
-  });
 
   useEffect(() => {
     menuPinnedRef.current = menuPinned;
@@ -264,39 +236,11 @@ export function OverlayApp() {
     }
   }, [instanceId, showFloatingBurst, triggerMotionAnim]);
 
-  // Keep live physics pause/toggle flags synced with React state
+  // Forward UI hover/menu/chat pause flag to Rust's native 60Hz loop (never pauses airborne gravity!)
   useEffect(() => {
-    const busyOrAsleep =
-      status.dndActive ||
-      status.state === "sleep" ||
-      status.state === "thinking" ||
-      status.state === "celebrate" ||
-      status.state === "error" ||
-      status.state === "talk";
-
-    physicsCfgRef.current = {
-      gravityEnabled: config?.gravityEnabled ?? true,
-      roamingEnabled: config?.roamingEnabled ?? true,
-      paused:
-        isHovered ||
-        menuOpen ||
-        menuPinned ||
-        chatOpen ||
-        isEating ||
-        busyOrAsleep,
-    };
-    wakePhysicsRef.current?.(false);
-  }, [
-    config?.gravityEnabled,
-    config?.roamingEnabled,
-    isHovered,
-    menuOpen,
-    menuPinned,
-    chatOpen,
-    isEating,
-    status.dndActive,
-    status.state,
-  ]);
+    const paused = isHovered || menuOpen || menuPinned || chatOpen || isEating;
+    api.setPetMotionPaused(instanceId, paused).catch(() => {});
+  }, [instanceId, isHovered, menuOpen, menuPinned, chatOpen, isEating]);
 
   useEffect(() => {
     document.body.classList.add("overlay-mode");
@@ -391,57 +335,15 @@ export function OverlayApp() {
 
     api
       .onToyState((ev) => {
-        if (ev.ownerInstanceId !== instanceId) {
-          if (fetchStageRef.current !== "idle") {
-            if (eatFinishTimer.current) {
-              window.clearTimeout(eatFinishTimer.current);
-              eatFinishTimer.current = null;
-            }
-            toyRef.current = null;
-            fetchStageRef.current = "idle";
-            setIsChasing(false);
-            setIsEating(false);
-          }
-          return;
-        }
-        if (!ev.active) {
-          if (eatFinishTimer.current) {
-            window.clearTimeout(eatFinishTimer.current);
-            eatFinishTimer.current = null;
-          }
-          toyRef.current = null;
-          fetchStageRef.current = "idle";
+        if (ev.ownerInstanceId !== instanceId || !ev.active) {
           setIsChasing(false);
           setIsEating(false);
           return;
         }
-        toyRef.current = ev;
-        if (ev.phase === "flying" || ev.phase === "settled") {
-          if (eatFinishTimer.current) {
-            window.clearTimeout(eatFinishTimer.current);
-            eatFinishTimer.current = null;
-          }
-          // Immediately start chasing whenever a fresh throw, food drop, or re-fling starts!
-          if (fetchStageRef.current !== "chasing") {
-            fetchStageRef.current = "chasing";
-            setIsChasing(true);
-            setIsEating(false);
-          }
-          wakePhysicsRef.current?.(true);
-        } else if (ev.phase === "carried") {
-          if (fetchStageRef.current !== "returning") {
-            fetchStageRef.current = "returning";
-            fetchReturnStartedAtRef.current = performance.now();
-            setIsChasing(true);
-            setIsEating(false);
-          }
-          wakePhysicsRef.current?.(true);
-        } else if (ev.phase === "eating") {
-          fetchStageRef.current = "eating";
+        if (ev.phase === "eating") {
           setIsChasing(false);
           setIsEating(true);
         } else if (ev.phase === "ready" || ev.phase === "grabbed") {
-          fetchStageRef.current = "idle";
           setIsChasing(false);
           setIsEating(false);
         }
@@ -466,301 +368,35 @@ export function OverlayApp() {
     };
   }, [clearMenuCloseTimer, closeMenu, handleHoverLeave, instanceId]);
 
-  // Desktop Gravity, Smooth Rust-Backed Drag Release, Fetch Chase, Physical Food Eat & Taskbar Roaming Loop
+  // Listen to native Rust 60Hz drag, gravity landing, roaming, and atomic fetch/eat motion states
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const win = getCurrentWindow();
     let active = true;
     let unlistenDragEnd: (() => void) | undefined;
     let unlistenDragMotion: (() => void) | undefined;
-    let posInFlight = false;
-    let pendingPos: { x: number; y: number } | null = null;
-    let rafId = 0;
-    let timerId = 0;
-    let lastTickMs = performance.now();
-    let lastMonitorRefreshMs = performance.now();
-    let monitorRefreshing = false;
+    let unlistenMotionState: (() => void) | undefined;
 
-    const refreshMonitorBounds = async () => {
-      try {
-        const [monitor, size] = await Promise.all([
-          currentMonitor(),
-          win.outerSize(),
-        ]);
-        if (!monitor || !active) return;
-        const dpr = monitor.scaleFactor || 1;
-        windowHalfWidthRef.current = size.width > 0 ? size.width * 0.5 : 160 * dpr;
-        const wa = monitor.workArea ?? {
-          position: monitor.position,
-          size: monitor.size,
-        };
-        const spriteRect = spriteHitboxRef.current?.getBoundingClientRect();
-        const spriteTopLogical =
-          spriteRect && spriteRect.height > 0 ? spriteRect.y : 204;
-        const feetOffset = Math.round(10 * dpr);
-        const horizontalMargin = Math.round(16 * dpr);
-        boundsRef.current = {
-          minX: wa.position.x - horizontalMargin,
-          maxX: wa.position.x + wa.size.width - size.width + horizontalMargin,
-          minY: wa.position.y - Math.round(spriteTopLogical * dpr),
-          floorY: wa.position.y + wa.size.height - size.height + feetOffset,
-          scaleFactor: dpr,
-        };
-      } catch {
-        // Ignore transient monitor query failures (e.g., locked desktop / sleep)
-      }
-    };
-    refreshBoundsRef.current = refreshMonitorBounds;
-
-    function flushWindowPosition() {
-      if (posInFlight || !pendingPos || !active || draggingRef.current) return;
-      const nextPos = pendingPos;
-      pendingPos = null;
-      posInFlight = true;
-      win
-        .setPosition(new PhysicalPosition(nextPos.x, nextPos.y))
-        .catch(() => {
-          // Ignore if window hidden or closing
-        })
-        .finally(() => {
-          posInFlight = false;
-          if (pendingPos && active && !draggingRef.current) {
-            flushWindowPosition();
-          }
-        });
-    }
-
-    function clearScheduled() {
-      if (timerId) {
-        window.clearTimeout(timerId);
-        timerId = 0;
-      }
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    }
-
-    function scheduleNext() {
-      if (!active || (typeof document !== "undefined" && document.hidden)) {
-        return;
-      }
-      if (rafId || timerId) return;
-
-      const b = bodyRef.current;
-      const bounds = boundsRef.current;
-      if (!b || !bounds || draggingRef.current) {
-        timerId = window.setTimeout(() => {
-          timerId = 0;
-          scheduleNext();
-        }, 100);
-        return;
-      }
-
-      const physCfg = physicsCfgRef.current;
-      const stage = fetchStageRef.current;
-      if (isFastPhysicsActive(b, bounds, physCfg, stage)) {
-        rafId = window.requestAnimationFrame((ts) => {
-          rafId = 0;
-          stepTick(ts, true);
-        });
-      } else if (
-        shouldStepOverlayPhysics(
-          b,
-          bounds,
-          physCfg,
-          stage,
-          Boolean(toyRef.current?.active),
-        )
-      ) {
-        const delay = b.mode === "walk" ? 33 : 100;
-        timerId = window.setTimeout(() => {
-          timerId = 0;
-          stepTick(performance.now(), false);
-        }, delay);
-      } else {
-        timerId = window.setTimeout(() => {
-          timerId = 0;
-          stepTick(performance.now(), false);
-        }, 250);
-      }
-    }
-
-    function wakeLoop(forceImmediate = false) {
-      if (!active || (typeof document !== "undefined" && document.hidden)) {
-        return;
-      }
-      if (!forceImmediate && rafId) return;
-      clearScheduled();
-      const now = performance.now();
-      if (now - lastTickMs > 120) {
-        lastTickMs = now - 16;
-      }
-      scheduleNext();
-    }
-    wakePhysicsRef.current = wakeLoop;
-
-    function stepTick(now: number, fromRaf: boolean) {
-      if (!active || (typeof document !== "undefined" && document.hidden)) {
-        return;
-      }
-      // Pace 120Hz/144Hz monitors cleanly at ~60Hz during gravity/chase
-      if (fromRaf && now - lastTickMs < 13.5) {
-        scheduleNext();
-        return;
-      }
-
-      const dt = Math.min(Math.max((now - lastTickMs) / 1000, 0.004), 0.08);
-      lastTickMs = now;
-
-      if (!monitorRefreshing && now - lastMonitorRefreshMs >= 6000) {
-        monitorRefreshing = true;
-        lastMonitorRefreshMs = now;
-        void refreshMonitorBounds().finally(() => {
-          monitorRefreshing = false;
-        });
-      }
-
-      if (!bodyRef.current || !boundsRef.current || draggingRef.current) {
-        scheduleNext();
-        return;
-      }
-
-      const physCfg = physicsCfgRef.current;
-      const toy = toyRef.current;
-      const stage = fetchStageRef.current;
-      if (
-        !shouldStepOverlayPhysics(
-          bodyRef.current,
-          boundsRef.current,
-          physCfg,
-          stage,
-          Boolean(toy && toy.active),
-        )
-      ) {
-        scheduleNext();
-        return;
-      }
-
-      // Determine active chase target for Fetch or Physical Food Drop
-      let chaseTarget: ChaseTarget | null = null;
-      const dpr = boundsRef.current.scaleFactor || 1;
-      const halfWidth = windowHalfWidthRef.current || 160 * dpr;
-
-      if (stage === "chasing" && toy && toy.active) {
-        chaseTarget = {
-          targetX: toy.x - halfWidth,
-          speedMultiplier: toy.mode === "food" ? 2.8 : 3.6,
-          stopToleranceLogical: toy.mode === "food" ? 28 : 22,
-        };
-      } else if (stage === "returning" && toy && toy.active) {
-        chaseTarget = {
-          targetX: toy.homeX,
-          speedMultiplier: 2.7,
-          stopToleranceLogical: 20,
-        };
-      }
-
-      const step = stepPetPhysics(
-        bodyRef.current,
-        boundsRef.current,
-        {
-          ...physCfg,
-          chaseTarget,
-        },
-        dt,
-      );
-      bodyRef.current = step.body;
-
-      if (step.landed) {
-        triggerMotionAnim("land");
-      }
-      setIsWalking((prev) => (prev === step.walking ? prev : step.walking));
-      setFacingLeft((prev) =>
-        prev === step.body.facingLeft ? prev : step.body.facingLeft,
-      );
-
-      // Advance Fetch / Physical Food Eat Choreography (STRICTLY gated by `toy.canCatch`!)
-      if (stage === "chasing" && toy && toy.active && toy.canCatch) {
-        const petCenterX = step.body.x + halfWidth;
-        const reachRadius = (toy.mode === "food" ? 56 : 48) * dpr;
-        const horizontalClose =
-          step.arrivedAtChaseTarget || Math.abs(petCenterX - toy.x) <= reachRadius;
-        const verticalClose = toy.y >= toy.floorY - 90 * dpr;
-
-        if (horizontalClose && verticalClose) {
-          if (toy.mode === "food") {
-            fetchStageRef.current = "eating";
-            setIsChasing(false);
-            setIsEating(true);
-            setFacingLeft(toy.x < petCenterX);
-            showFloatingBurst("Nom nom! ✨");
-            api.startEatingFood(instanceId).catch(() => {});
-
-            if (eatFinishTimer.current) window.clearTimeout(eatFinishTimer.current);
-            eatFinishTimer.current = window.setTimeout(() => {
-              eatFinishTimer.current = null;
-              fetchStageRef.current = "idle";
-              toyRef.current = null;
-              setIsEating(false);
-              api
-                .completeFoodEat(instanceId)
-                .then((care) => {
-                  setCareOverride(care);
-                  triggerMotionAnim("squish");
-                  showFloatingBurst("Yum! 💖");
-                })
-                .catch(() => {});
-            }, 780);
-          } else {
-            fetchStageRef.current = "returning";
-            fetchReturnStartedAtRef.current = now;
-            api.catchDesktopToy(instanceId).catch(() => {});
-          }
+    api
+      .onPetMotionState((ev) => {
+        if (ev.instanceId !== instanceId || !active) return;
+        setIsWalking((prev) => (prev === ev.walking ? prev : ev.walking));
+        setFacingLeft((prev) => (prev === ev.facingLeft ? prev : ev.facingLeft));
+        setIsChasing((prev) => (prev === ev.chasing ? prev : ev.chasing));
+        setIsEating((prev) => (prev === ev.eating ? prev : ev.eating));
+        if (ev.landed) {
+          triggerMotionAnim("land");
+        } else if (ev.squish) {
+          triggerMotionAnim("squish");
         }
-      } else if (stage === "returning" && toy && toy.active) {
-        const timedOut = now - fetchReturnStartedAtRef.current > 5000;
-        if (step.arrivedAtChaseTarget || timedOut) {
-          fetchStageRef.current = "idle";
-          setIsChasing(false);
-          api
-            .completeToyFetch(instanceId)
-            .then((care) => {
-              setCareOverride(care);
-              triggerMotionAnim("squish");
-              showFloatingBurst("+18 Mood 💖 · Fling!");
-            })
-            .catch(() => {});
+        if (ev.burstText) {
+          showFloatingBurst(ev.burstText);
         }
-      }
-
-      if (step.moved && !draggingRef.current) {
-        pendingPos = {
-          x: Math.round(step.body.x),
-          y: Math.round(step.body.y),
-        };
-        flushWindowPosition();
-      }
-
-      scheduleNext();
-    }
-
-    const init = async () => {
-      await refreshMonitorBounds();
-      try {
-        const pos = await win.outerPosition();
-        if (!active) return;
-        const floorY = boundsRef.current?.floorY ?? pos.y;
-        const grounded = pos.y >= floorY - 2;
-        bodyRef.current = createInitialPhysicsBody(pos.x, pos.y, grounded);
-        setFacingLeft(bodyRef.current.facingLeft);
-        wakeLoop(true);
-      } catch {
-        // Ignore if window closed during init
-      }
-    };
-
-    init();
+      })
+      .then((fn) => {
+        if (active) unlistenMotionState = fn;
+        else fn();
+      })
+      .catch(() => {});
 
     api
       .onOverlayDragMotion((ev) => {
@@ -785,37 +421,11 @@ export function OverlayApp() {
     api
       .onOverlayDragEnded((ev) => {
         if (ev.instanceId !== instanceId || !active) return;
-        const endedSeq = dragSeqRef.current;
         setIsDragging(false);
         setDragTiltDeg(0);
         setLiftedHigh(false);
-        pendingPos = null;
-
-        const floorY = boundsRef.current?.floorY ?? ev.y;
-        const stayedGrounded = !ev.moved && ev.y >= floorY - 4;
-        bodyRef.current = {
-          ...(bodyRef.current ?? createInitialPhysicsBody(ev.x, ev.y, stayedGrounded)),
-          x: ev.x,
-          y: ev.y,
-          vx: ev.moved ? ev.vx : 0,
-          vy: ev.moved ? ev.vy : 0,
-          grounded: stayedGrounded,
-          mode: "rest",
-          modeTimerSecs: 2.2,
-        };
         draggingRef.current = false;
         syncHitRects(false);
-        wakeLoop(true);
-
-        // Refresh monitor bounds in the background without racing any subsequent fast drag!
-        void refreshMonitorBounds().then(() => {
-          if (!active || dragSeqRef.current !== endedSeq || draggingRef.current) return;
-          const nextFloorY = boundsRef.current?.floorY;
-          if (bodyRef.current && nextFloorY !== undefined && bodyRef.current.y >= nextFloorY - 4) {
-            bodyRef.current.y = nextFloorY;
-            bodyRef.current.grounded = true;
-          }
-        });
 
         // Single-click (without drag or recent double-click) = instant tactile pet squish & hearts!
         // Delayed 210ms so double-clicking for Quick Chat cleanly cancels the pat.
@@ -834,18 +444,6 @@ export function OverlayApp() {
       })
       .catch(() => {});
 
-    const handleVisibilityChange = () => {
-      if (!active) return;
-      if (document.hidden) {
-        clearScheduled();
-      } else {
-        wakeLoop(true);
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", handleVisibilityChange);
-    }
-
     const handleReleaseDrag = () => {
       if (draggingRef.current) {
         api.endOverlayDrag(instanceId).catch(() => {
@@ -858,15 +456,10 @@ export function OverlayApp() {
 
     return () => {
       active = false;
-      refreshBoundsRef.current = null;
-      wakePhysicsRef.current = null;
-      clearScheduled();
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", handleVisibilityChange);
-      }
       window.removeEventListener("mouseup", handleReleaseDrag);
       unlistenDragEnd?.();
       unlistenDragMotion?.();
+      unlistenMotionState?.();
     };
   }, [
     closeMenu,
@@ -905,14 +498,14 @@ export function OverlayApp() {
       lastUpdatedUnix: 0,
     };
 
-  // Recalculate monitor ceiling bounds whenever the pet sprite mounts or scale changes
+  // Re-report live sprite hit rect whenever the pet sprite mounts or scale changes so Rust bounds/mouth match
   useEffect(() => {
     if (!activePet || !slot) return;
     const rafId = window.requestAnimationFrame(() => {
-      refreshBoundsRef.current?.();
+      syncHitRects();
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [activePet?.id, slot?.scale]);
+  }, [activePet?.id, slot?.scale, syncHitRects]);
 
   // Synchronously report live interactive DOM rects to Rust so hover menu/snack tray never flickers
   useLayoutEffect(() => {
@@ -962,7 +555,6 @@ export function OverlayApp() {
       return;
     }
     e.preventDefault();
-    dragSeqRef.current += 1;
     draggingRef.current = true;
     setIsWalking(false);
     api.beginOverlayDrag(instanceId).catch(() => {

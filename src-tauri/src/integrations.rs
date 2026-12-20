@@ -56,9 +56,33 @@ fn sh_single_quote(raw: &str) -> String {
     format!("'{}'", cleaned.replace('\'', "'\\''"))
 }
 
+/// Quotes a file path for Windows `cmd.exe` (which does NOT treat single quotes as quoting delimiters).
+fn cmd_double_quote_path(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0' | '"'))
+        .collect();
+    format!("\"{cleaned}\"")
+}
+
+/// Quotes a hook parameter for Windows `cmd.exe` -> PowerShell safely, neutralizing metacharacters.
+fn cmd_double_quote_arg(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0' | '"' | '`' | '$'))
+        .map(|c| match c {
+            '%' | '^' | '&' | '|' | '<' | '>' => ' ',
+            other => other,
+        })
+        .collect();
+    format!("\"{cleaned}\"")
+}
+
 /// Writes cross-platform, silent, zero-dependency notifier helper scripts into `~/.vibepet/`.
 /// Passing `-JsonOut` (or `--json-out`) emits `{}` to stdout so strict JSON-hook agents
-/// (Gemini CLI, Antigravity CLI, Cursor) never fail hook parsing.
+/// (Antigravity, Gemini CLI, Cursor) never fail hook parsing.
+/// Passing `-CheckStopStdin` (or `--check-stop-stdin`) inspects Antigravity `Stop` stdin JSON
+/// and maps `terminationReason == "ERROR"` (or non-empty `error`) to event `"error"`.
 pub fn ensure_helper_scripts(
     home: &Path,
     port: u16,
@@ -76,9 +100,22 @@ pub fn ensure_helper_scripts(
   [string]$Source = 'cli',
   [string]$Event = 'done',
   [string]$Message = '',
-  [switch]$JsonOut
+  [switch]$JsonOut,
+  [switch]$CheckStopStdin
 )
 $ErrorActionPreference = 'SilentlyContinue'
+if ($CheckStopStdin -and [Console]::IsInputRedirected) {{
+  try {{
+    $rawIn = [Console]::In.ReadToEnd()
+    if ($rawIn) {{
+      $obj = $rawIn | ConvertFrom-Json
+      if ($obj.terminationReason -eq 'ERROR' -or ($obj.error -and [string]$obj.error -ne '')) {{
+        $Event = 'error'
+        $Message = 'Antigravity hit an error.'
+      }}
+    }}
+  }} catch {{}}
+}}
 $headers = @{{ 'Content-Type' = 'application/json' }}
 $token = {ps_token}
 if ($token -ne '') {{ $headers['X-Pet-Token'] = $token }}
@@ -87,6 +124,7 @@ try {{
   Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:{port}/event' -Headers $headers -Body $body -TimeoutSec 2 | Out-Null
 }} catch {{}}
 if ($JsonOut) {{ Write-Output '{{}}' }}
+exit 0
 "#
     );
     fs::write(&ps1_path, ps1_content)
@@ -139,7 +177,17 @@ SOURCE="${{1:-cli}}"
 EVENT="${{2:-done}}"
 MSG="${{3:-}}"
 JSON_OUT="${{4:-}}"
+CHECK_STOP="${{5:-}}"
 {sh_token_line}
+if [ "$CHECK_STOP" = "--check-stop-stdin" ] && [ ! -t 0 ]; then
+  STDIN_DATA="$(cat 2>/dev/null || true)"
+  case "$STDIN_DATA" in
+    *'"terminationReason":"ERROR"'*|*'"terminationReason": "ERROR"'*)
+      EVENT='error'
+      MSG='Antigravity hit an error.'
+      ;;
+  esac
+fi
 json_escape() {{
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  '
 }}
@@ -160,6 +208,7 @@ fi
 if [ "$JSON_OUT" = "--json-out" ]; then
   printf '{{}}\n'
 fi
+exit 0
 "#
     );
     fs::write(&sh_path, sh_content).map_err(|e| format!("Cannot write notify.sh: {e}"))?;
@@ -184,6 +233,53 @@ pub fn refresh_helper_scripts_if_present(home: &Path, port: u16, token: Option<&
     }
 }
 
+fn build_hook_command_for_os(
+    home: &Path,
+    source: &str,
+    event: &str,
+    message: &str,
+    json_out: bool,
+    check_stop_stdin: bool,
+    is_windows: bool,
+) -> String {
+    let scripts_dir = vibepet_scripts_dir(home);
+    if is_windows {
+        let ps1 = scripts_dir.join("notify.ps1");
+        let json_flag = if json_out { " -JsonOut" } else { "" };
+        let stop_flag = if check_stop_stdin {
+            " -CheckStopStdin"
+        } else {
+            ""
+        };
+        format!(
+            "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File {} -Source {} -Event {} -Message {}{}{}",
+            cmd_double_quote_path(&ps1.to_string_lossy()),
+            cmd_double_quote_arg(source),
+            cmd_double_quote_arg(event),
+            cmd_double_quote_arg(message),
+            json_flag,
+            stop_flag
+        )
+    } else {
+        let sh = scripts_dir.join("notify.sh");
+        let json_flag = if json_out { " --json-out" } else { "" };
+        let stop_flag = if check_stop_stdin {
+            " --check-stop-stdin"
+        } else {
+            ""
+        };
+        format!(
+            "{} {} {} {}{}{}",
+            sh_single_quote(&sh.to_string_lossy()),
+            sh_single_quote(source),
+            sh_single_quote(event),
+            sh_single_quote(message),
+            json_flag,
+            stop_flag
+        )
+    }
+}
+
 fn build_hook_command(
     home: &Path,
     source: &str,
@@ -191,35 +287,41 @@ fn build_hook_command(
     message: &str,
     json_out: bool,
 ) -> String {
-    let scripts_dir = vibepet_scripts_dir(home);
-    if cfg!(target_os = "windows") {
-        let ps1 = scripts_dir.join("notify.ps1");
-        let json_flag = if json_out { " -JsonOut" } else { "" };
-        format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -File {} -Source {} -Event {} -Message {}{}",
-            ps_single_quote(&ps1.to_string_lossy()),
-            ps_single_quote(source),
-            ps_single_quote(event),
-            ps_single_quote(message),
-            json_flag
-        )
-    } else {
-        let sh = scripts_dir.join("notify.sh");
-        let json_flag = if json_out { " --json-out" } else { "" };
-        format!(
-            "{} {} {} {}{}",
-            sh_single_quote(&sh.to_string_lossy()),
-            sh_single_quote(source),
-            sh_single_quote(event),
-            sh_single_quote(message),
-            json_flag
-        )
-    }
+    build_hook_command_for_os(
+        home,
+        source,
+        event,
+        message,
+        json_out,
+        false,
+        cfg!(target_os = "windows"),
+    )
+}
+
+fn build_antigravity_hook_command(
+    home: &Path,
+    event: &str,
+    message: &str,
+    check_stop_stdin: bool,
+) -> String {
+    build_hook_command_for_os(
+        home,
+        "antigravity",
+        event,
+        message,
+        true,
+        check_stop_stdin,
+        cfg!(target_os = "windows"),
+    )
 }
 
 fn is_vibepet_entry(val: &Value) -> bool {
     let s = val.to_string();
     s.contains(".vibepet") || (s.contains("127.0.0.1:") && s.contains("/event"))
+}
+
+fn is_vibepet_antigravity_entry(val: &Value) -> bool {
+    is_vibepet_entry(val) && val.to_string().to_lowercase().contains("antigravity")
 }
 
 fn file_contains_vibepet(path: &Path) -> bool {
@@ -228,13 +330,56 @@ fn file_contains_vibepet(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_antigravity_native_connected(agy_hooks: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(agy_hooks) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(group) = root.get("vibepet").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if group.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    ["PreInvocation", "PreToolUse", "Stop"].iter().any(|key| {
+        group
+            .get(*key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+    })
+}
+
+fn is_gemini_cli_connected(gemini_settings: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(gemini_settings) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(hooks) = root.get("hooks").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    hooks.values().any(|val| {
+        val.as_array().is_some_and(|arr| {
+            arr.iter().any(|item| {
+                let s = item.to_string().to_lowercase();
+                is_vibepet_entry(item) && (s.contains("gemini-cli") || !s.contains("antigravity"))
+            })
+        })
+    })
+}
+
 pub fn detect_integrations(home: &Path) -> Vec<IntegrationStatus> {
     let agy_hooks = home.join(".gemini").join("config").join("hooks.json");
     let gemini_settings = home.join(".gemini").join("settings.json");
     let agy_detected = home.join(".gemini").join("antigravity").exists()
+        || home.join(".gemini").join("antigravity-cli").exists()
+        || home.join(".gemini").join("antigravity-ide").exists()
         || agy_hooks.exists()
         || home.join(".gemini").exists();
-    let agy_connected = file_contains_vibepet(&agy_hooks) || file_contains_vibepet(&gemini_settings);
+    let agy_connected = is_antigravity_native_connected(&agy_hooks);
 
     let codex_toml = home.join(".codex").join("config.toml");
     let codex_detected = home.join(".codex").exists();
@@ -249,14 +394,14 @@ pub fn detect_integrations(home: &Path) -> Vec<IntegrationStatus> {
     let cursor_connected = file_contains_vibepet(&cursor_hooks);
 
     let gemini_detected = home.join(".gemini").exists();
-    let gemini_connected = file_contains_vibepet(&gemini_settings);
+    let gemini_connected = is_gemini_cli_connected(&gemini_settings);
 
     vec![
         IntegrationStatus {
             id: "antigravity".into(),
             name: "Google Antigravity (IDE & CLI)".into(),
             category: "IDE + Agent".into(),
-            description: "Binds Antigravity.exe window + installs lifecycle hooks in ~/.gemini/config/hooks.json & settings.json.".into(),
+            description: "Binds Antigravity.exe window + installs native hooks (PreInvocation, PreToolUse ask_question, Stop) in ~/.gemini/config/hooks.json.".into(),
             detected: agy_detected,
             connected: agy_connected,
             config_path: agy_hooks.to_string_lossy().to_string(),
@@ -437,6 +582,148 @@ fn patch_codex_toml(path: &Path, codex_ps1: &Path, sh_path: &Path, add: bool) ->
     Ok(())
 }
 
+fn cleanup_legacy_antigravity_settings(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    if let Some(obj) = root.as_object_mut() {
+        if let Some(hooks_obj) = obj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+            let keys: Vec<String> = hooks_obj.keys().cloned().collect();
+            for key in keys {
+                if let Some(arr) = hooks_obj.get_mut(&key).and_then(|v| v.as_array_mut()) {
+                    let before = arr.len();
+                    arr.retain(|item| !is_vibepet_antigravity_entry(item));
+                    if arr.len() != before {
+                        changed = true;
+                    }
+                    if arr.is_empty() && before > 0 {
+                        hooks_obj.remove(&key);
+                    }
+                }
+            }
+            if changed && hooks_obj.is_empty() {
+                obj.remove("hooks");
+            }
+        }
+    }
+    if changed {
+        let pretty = serde_json::to_string_pretty(&root)
+            .map_err(|e| format!("Failed serializing {}: {e}", path.display()))?;
+        fs::write(path, pretty)
+            .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Patches `~/.gemini/config/hooks.json` using Google Antigravity's official native format:
+/// top-level named hook group `"vibepet"` mapping directly to `PreInvocation`, `PreToolUse`, and `Stop`.
+/// Also strips any legacy broken Gemini-CLI `"hooks": { "BeforeAgent", ... }` VibePet entries.
+fn patch_antigravity_hooks(home: &Path, path: &Path, add: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create config dir: {e}"))?;
+    }
+
+    let mut root: Value = if path.exists() {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?
+        }
+    } else if !add {
+        return Ok(());
+    } else {
+        json!({})
+    };
+
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| format!("Root of {} must be a JSON object", path.display()))?;
+
+    // Clean up legacy Gemini-style `hooks.{BeforeAgent,AfterAgent,Notification}` entries left by older VibePet versions
+    let mut remove_empty_legacy_hooks = false;
+    if let Some(legacy_hooks) = obj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+        for legacy_key in ["BeforeAgent", "AfterAgent", "Notification"] {
+            if let Some(arr) = legacy_hooks.get_mut(legacy_key).and_then(|v| v.as_array_mut()) {
+                let before = arr.len();
+                arr.retain(|item| !is_vibepet_entry(item));
+                if arr.is_empty() && before > 0 {
+                    legacy_hooks.remove(legacy_key);
+                }
+            }
+        }
+        if legacy_hooks.is_empty() {
+            remove_empty_legacy_hooks = true;
+        }
+    }
+    if remove_empty_legacy_hooks {
+        obj.remove("hooks");
+    }
+
+    if add {
+        let thinking_cmd =
+            build_antigravity_hook_command(home, "thinking", "Antigravity is working...", false);
+        let question_cmd = build_antigravity_hook_command(
+            home,
+            "needs_approval",
+            "Antigravity has a question!",
+            false,
+        );
+        let stop_cmd =
+            build_antigravity_hook_command(home, "done", "Antigravity wrapped up!", true);
+
+        obj.insert(
+            "vibepet".into(),
+            json!({
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": thinking_cmd,
+                        "timeout": 5
+                    }
+                ],
+                "PreToolUse": [
+                    {
+                        "matcher": "ask_question",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": question_cmd,
+                                "timeout": 5
+                            }
+                        ]
+                    }
+                ],
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": stop_cmd,
+                        "timeout": 5
+                    }
+                ]
+            }),
+        );
+    } else {
+        obj.remove("vibepet");
+    }
+
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed serializing {}: {e}", path.display()))?;
+    fs::write(path, pretty).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    Ok(())
+}
+
 pub fn connect_integration_at(
     home: &Path,
     integration_id: &str,
@@ -454,26 +741,13 @@ pub fn connect_integration_at(
         "antigravity" => {
             let agy_hooks = home.join(".gemini").join("config").join("hooks.json");
             let gemini_settings = home.join(".gemini").join("settings.json");
-            let events = vec![
-                (
-                    "BeforeAgent",
-                    build_hook_command(home, "antigravity", "thinking", "Antigravity is cooking...", true),
-                ),
-                (
-                    "AfterAgent",
-                    build_hook_command(home, "antigravity", "done", "Antigravity wrapped up!", true),
-                ),
-                (
-                    "Notification",
-                    build_hook_command(home, "antigravity", "needs_approval", "Antigravity needs your input!", true),
-                ),
-            ];
-            patch_nested_json_hooks(&agy_hooks, &events, true, false)?;
-            patch_nested_json_hooks(&gemini_settings, &events, true, false)?;
+            patch_antigravity_hooks(home, &agy_hooks, true)?;
+            // Clean up any legacy broken antigravity entries inside ~/.gemini/settings.json without touching gemini-cli hooks
+            cleanup_legacy_antigravity_settings(&gemini_settings)?;
             Ok(IntegrationActionResult {
                 id: "antigravity".into(),
                 connected: true,
-                message: "Connected Antigravity hooks (~/.gemini/config/hooks.json & settings.json)".into(),
+                message: "Connected native Antigravity hooks (~/.gemini/config/hooks.json: PreInvocation, PreToolUse ask_question, Stop)".into(),
                 config_path: agy_hooks.to_string_lossy().to_string(),
                 helper_script: helper_str,
             })
@@ -576,13 +850,8 @@ pub fn disconnect_integration_at(
         "antigravity" => {
             let agy_hooks = home.join(".gemini").join("config").join("hooks.json");
             let gemini_settings = home.join(".gemini").join("settings.json");
-            let events = [
-                ("BeforeAgent", String::new()),
-                ("AfterAgent", String::new()),
-                ("Notification", String::new()),
-            ];
-            patch_nested_json_hooks(&agy_hooks, &events, false, false)?;
-            patch_nested_json_hooks(&gemini_settings, &events, false, false)?;
+            patch_antigravity_hooks(home, &agy_hooks, false)?;
+            cleanup_legacy_antigravity_settings(&gemini_settings)?;
             Ok(IntegrationActionResult {
                 id: "antigravity".into(),
                 connected: false,
@@ -701,13 +970,25 @@ mod tests {
         assert!(cursor_json["hooks"]["beforeSubmitPrompt"].is_array());
         assert!(cursor_json["hooks"]["stop"].is_array());
 
-        // Verify Antigravity hooks.json created cleanly
+        // Verify Antigravity hooks.json uses official native named hook group schema (NOT legacy Gemini CLI schema)
         let agy_json: Value = serde_json::from_str(
             &fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
         )
         .unwrap();
-        assert!(agy_json["hooks"]["BeforeAgent"].is_array());
-        assert!(agy_json["hooks"]["AfterAgent"].is_array());
+        assert!(agy_json.get("hooks").is_none(), "legacy Gemini hooks wrapper must not be written for Antigravity");
+        assert!(agy_json["vibepet"]["PreInvocation"].is_array());
+        assert_eq!(agy_json["vibepet"]["PreInvocation"][0]["timeout"], 5);
+        assert!(agy_json["vibepet"]["PreToolUse"].is_array());
+        assert_eq!(agy_json["vibepet"]["PreToolUse"][0]["matcher"], "ask_question");
+        assert!(agy_json["vibepet"]["Stop"].is_array());
+        assert!(agy_json["vibepet"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("check-stop-stdin")
+            || agy_json["vibepet"]["Stop"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("CheckStopStdin"));
 
         // Detection sees all 5 connected
         let statuses = detect_integrations(home);
@@ -719,6 +1000,87 @@ mod tests {
         assert!(!codex_after.contains("notify = ["));
         assert!(codex_after.contains("model = \"gpt-5-codex\""));
         assert!(codex_after.contains("[tui]"));
+
+        // Disconnect Antigravity & verify gemini_cli remains intact while vibepet group is removed
+        disconnect_integration_at(home, "antigravity").unwrap();
+        let statuses_after = detect_integrations(home);
+        assert!(!statuses_after.iter().find(|s| s.id == "antigravity").unwrap().connected);
+        assert!(statuses_after.iter().find(|s| s.id == "gemini_cli").unwrap().connected);
+    }
+
+    #[test]
+    fn migrates_legacy_antigravity_gemini_schema_and_preserves_other_hooks() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let agy_hooks = home.join(".gemini").join("config").join("hooks.json");
+        let gemini_settings = home.join(".gemini").join("settings.json");
+        fs::create_dir_all(agy_hooks.parent().unwrap()).unwrap();
+        fs::create_dir_all(gemini_settings.parent().unwrap()).unwrap();
+
+        // Seed broken legacy VibePet Antigravity entries + unrelated user hook
+        fs::write(
+            &agy_hooks,
+            r#"{
+              "my-linter-hook": { "PostToolUse": [] },
+              "hooks": {
+                "BeforeAgent": [{ "hooks": [{ "type": "command", "command": "/home/u/.vibepet/notify.sh antigravity thinking hi" }] }]
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &gemini_settings,
+            r#"{
+              "hooks": {
+                "BeforeAgent": [
+                  { "hooks": [{ "type": "command", "command": "/home/u/.vibepet/notify.sh antigravity thinking hi" }] },
+                  { "hooks": [{ "type": "command", "command": "/home/u/.vibepet/notify.sh gemini-cli thinking hi" }] }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // Legacy broken schema must NOT report connected
+        let before = detect_integrations(home);
+        assert!(!before.iter().find(|s| s.id == "antigravity").unwrap().connected);
+
+        // Reconnecting writes native vibepet group, preserves my-linter-hook and gemini-cli, strips legacy antigravity
+        connect_integration_at(home, "antigravity", 47890, None).unwrap();
+        let agy_json: Value = serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+        assert!(agy_json["my-linter-hook"].is_object());
+        assert!(agy_json.get("hooks").is_none());
+        assert!(agy_json["vibepet"]["PreInvocation"].is_array());
+
+        let gem_raw = fs::read_to_string(&gemini_settings).unwrap();
+        assert!(!gem_raw.contains("antigravity"));
+        assert!(gem_raw.contains("gemini-cli"));
+
+        let after = detect_integrations(home);
+        assert!(after.iter().find(|s| s.id == "antigravity").unwrap().connected);
+        assert!(after.iter().find(|s| s.id == "gemini_cli").unwrap().connected);
+    }
+
+    #[test]
+    fn windows_hook_commands_use_cmd_double_quotes_and_hidden_window() {
+        let win_home = Path::new(r"C:\Users\John Doe");
+        let cmd = build_hook_command_for_os(
+            win_home,
+            "antigravity",
+            "done",
+            "Hi %PATH% & $(calc) | ok",
+            true,
+            true,
+            true,
+        );
+        assert!(cmd.contains("-WindowStyle Hidden"));
+        assert!(cmd.contains(r#"-File "C:\Users\John Doe/.vibepet/notify.ps1""#) || cmd.contains(r#"-File "C:\Users\John Doe\.vibepet\notify.ps1""#));
+        assert!(cmd.contains("-JsonOut -CheckStopStdin"));
+        assert!(!cmd.contains("'C:\\Users"));
+        assert!(!cmd.contains('%'));
+        assert!(!cmd.contains('&'));
+        assert!(!cmd.contains('|'));
+        assert!(!cmd.contains('$'));
     }
 
     #[test]
@@ -736,6 +1098,11 @@ mod tests {
 
         let cmd = build_custom_agent_command(dir.path(), "my'agent", "done", "hi $(id)");
         assert!(!cmd.contains("\"hi $(id)\""));
-        assert!(cmd.contains("hi $(id)"));
+        if cfg!(target_os = "windows") {
+            assert!(cmd.contains("\"hi (id)\""));
+            assert!(!cmd.contains("$("));
+        } else {
+            assert!(cmd.contains("'hi $(id)'"));
+        }
     }
 }

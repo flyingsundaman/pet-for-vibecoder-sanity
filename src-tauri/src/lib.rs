@@ -4,6 +4,7 @@ pub mod integrations;
 pub mod models;
 pub mod os;
 pub mod petpack;
+pub mod physics;
 pub mod rules;
 pub mod safety;
 pub mod sanity;
@@ -15,8 +16,9 @@ use integrations::{IntegrationActionResult, IntegrationStatus};
 use models::{
     ActivePetSlot, ActiveWindowInfo, AiProvider, AppConfig, BindingRule, ChatMessage, ChatResponse,
     DesktopPropMode, DesktopToyEvent, OverlayDragEndedEvent, OverlayDragMotionEvent,
-    OverlayHitRect, PetCareState, PetManifest, PetRuntimeStatus, PetState, PetSummary, RuleAction,
-    RuleMatch, RunningAppInfo, SnackKind, ToyKind, ToyPhase, WebhookEventPayload,
+    OverlayHitRect, PetCareState, PetManifest, PetMotionStateEvent, PetRuntimeStatus, PetState,
+    PetSummary, RuleAction, RuleMatch, RunningAppInfo, SnackKind, ToyKind, ToyPhase,
+    WebhookEventKind, WebhookEventPayload,
 };
 use os::OsPlatformAdapter;
 use sanity::SanityTracker;
@@ -104,11 +106,24 @@ pub struct ActiveDesktopToy {
     pub spawned_at: Instant,
     pub last_tick_at: Instant,
     pub ready_until: Option<Instant>,
+    pub return_started_at: Option<Instant>,
+    pub eating_until: Option<Instant>,
     pub grab_start_x: f64,
     pub grab_start_y: f64,
     pub grab_moved: bool,
     pub toy_last_ignore: Option<bool>,
     pub emit_counter: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct PetBodyRuntime {
+    pub body: physics::PetPhysicsBody,
+    pub last_tick_at: Instant,
+    pub last_walking: bool,
+    pub last_facing_left: bool,
+    pub last_falling: bool,
+    pub last_chasing: bool,
+    pub last_eating: bool,
 }
 
 impl ActiveDesktopToy {
@@ -192,6 +207,8 @@ pub struct AppState {
     pub os_adapter: Box<dyn OsPlatformAdapter>,
     pub webhook_tx: mpsc::UnboundedSender<WebhookEventPayload>,
     pub overlay_hit_regions: RwLock<HashMap<String, OverlayHitRegion>>,
+    pub pet_bodies: Mutex<HashMap<String, PetBodyRuntime>>,
+    pub pet_paused: RwLock<HashMap<String, bool>>,
     pub active_drag: Mutex<Option<ActiveOverlayDrag>>,
     pub desktop_toy: Mutex<Option<ActiveDesktopToy>>,
     pub toy_hidden_since: Mutex<Option<Instant>>,
@@ -323,6 +340,12 @@ fn sync_pet_windows(app: &AppHandle, cfg: &AppConfig) {
                     finish_active_drag(app, &state, Some(instance_id));
                     if let Ok(mut regions) = state.overlay_hit_regions.write() {
                         regions.remove(instance_id);
+                    }
+                    if let Ok(mut bodies) = state.pet_bodies.lock() {
+                        bodies.remove(instance_id);
+                    }
+                    if let Ok(mut paused) = state.pet_paused.write() {
+                        paused.remove(instance_id);
                     }
                     let should_hide_toy = state
                         .desktop_toy
@@ -927,6 +950,18 @@ fn set_overlay_hit_rects(
     }
 }
 
+fn emit_pet_motion_state(app: &AppHandle, ev: &PetMotionStateEvent) {
+    let label = window_label_for_slot(&ev.instance_id);
+    let _ = app.emit_to(&label, "pet-motion-state", ev);
+}
+
+#[tauri::command]
+fn set_pet_motion_paused(state: State<AppState>, instance_id: String, paused: bool) {
+    if let Ok(mut map) = state.pet_paused.write() {
+        map.insert(instance_id, paused);
+    }
+}
+
 fn attach_pet_overlay_guards(app: &AppHandle, win: &tauri::WebviewWindow) {
     let label = win.label().to_string();
     let app_handle = app.clone();
@@ -1029,6 +1064,15 @@ fn emit_toy_state(app: &AppHandle, ev: &DesktopToyEvent) {
     let _ = app.emit_to(&owner_label, "toy-state", ev);
 }
 
+fn live_sprite_rect(state: &AppState, instance_id: &str) -> OverlayHitRect {
+    state
+        .overlay_hit_regions
+        .read()
+        .ok()
+        .and_then(|map| map.get(instance_id).and_then(|r| r.rects.first().copied()))
+        .unwrap_or_else(models::default_sprite_hit_rect)
+}
+
 fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option<&str>) {
     let finished = if let Ok(mut guard) = state.active_drag.lock() {
         match guard.as_ref() {
@@ -1051,11 +1095,13 @@ fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option
     }
 
     // Read actual OS window position on release without risking a tao main-thread panic
-    let (final_x, final_y) = app
-        .get_webview_window(&drag.label)
-        .and_then(|w| nonblocking_window_pos(&*state.os_adapter, &w))
-        .map(|(x, y)| (x as f64, y as f64))
-        .unwrap_or((drag.last_x, drag.last_y));
+    let win_opt = app.get_webview_window(&drag.label);
+    let win_rect = win_opt
+        .as_ref()
+        .and_then(|w| nonblocking_window_rect(&*state.os_adapter, w));
+    let (final_x, final_y, win_w, win_h) = win_rect
+        .map(|(x, y, w, h)| (x as f64, y as f64, w as f64, h as f64))
+        .unwrap_or((drag.last_x, drag.last_y, 320.0 * drag.dpr, 340.0 * drag.dpr));
 
     // If the user held the pet still before dropping, release with zero throw momentum
     let stale_vel = drag.last_moved_at.elapsed() > Duration::from_millis(85);
@@ -1064,6 +1110,40 @@ fn finish_active_drag(app: &AppHandle, state: &AppState, filter_instance: Option
     } else {
         models::clamp_drag_release_velocity(drag.vx, drag.vy, drag.dpr)
     };
+
+    // Immediately hand released position & toss velocity to Rust's native 60Hz gravity loop
+    // using a freshly queried monitor work area at the drop point (fixes multi-monitor drops).
+    let sprite_rect = live_sprite_rect(state, &drag.instance_id);
+    let floor_y = win_opt
+        .as_ref()
+        .and_then(|w| {
+            monitor_work_area_for_point(w, final_x + win_w * 0.5, final_y + win_h * 0.5, true)
+        })
+        .map(|wa| physics::compute_pet_bounds(wa, win_w, sprite_rect).floor_y)
+        .unwrap_or(final_y);
+    let stayed_grounded = !drag.moved && final_y >= floor_y - 4.0;
+    let now = Instant::now();
+    if let Ok(mut bodies) = state.pet_bodies.lock() {
+        let entry = bodies
+            .entry(drag.instance_id.clone())
+            .or_insert_with(|| PetBodyRuntime {
+                body: physics::PetPhysicsBody::new(final_x, final_y, stayed_grounded, now.elapsed().as_nanos() as u64 ^ 0x517c_c1b7_2722_0a95),
+                last_tick_at: now,
+                last_walking: false,
+                last_facing_left: false,
+                last_falling: false,
+                last_chasing: false,
+                last_eating: false,
+            });
+        entry.body.x = final_x;
+        entry.body.y = final_y;
+        entry.body.vx = vx;
+        entry.body.vy = vy;
+        entry.body.grounded = stayed_grounded;
+        entry.body.mode = physics::PetMotionMode::Rest;
+        entry.body.mode_timer_secs = 2.2;
+        entry.last_tick_at = now;
+    }
 
     let _ = app.emit_to(
         &drag.label,
@@ -1466,6 +1546,8 @@ fn spawn_desktop_prop(
         spawned_at: now,
         last_tick_at: now,
         ready_until: None,
+        return_started_at: None,
+        eating_until: None,
         grab_start_x: start_x,
         grab_start_y: start_y,
         grab_moved: false,
@@ -1570,6 +1652,7 @@ fn catch_desktop_toy(app: AppHandle, state: State<AppState>, instance_id: String
                 toy.phase = ToyPhase::Carried;
                 toy.vx = 0.0;
                 toy.vy = 0.0;
+                toy.return_started_at = Some(Instant::now());
                 Some(toy.to_event(true))
             } else {
                 None
@@ -1596,6 +1679,7 @@ fn start_eating_food(app: AppHandle, state: State<AppState>, instance_id: String
                 toy.phase = ToyPhase::Eating;
                 toy.vx = 0.0;
                 toy.vy = 0.0;
+                toy.eating_until = Some(Instant::now() + Duration::from_millis(780));
                 Some(toy.to_event(true))
             } else {
                 None
@@ -1611,24 +1695,23 @@ fn start_eating_food(app: AppHandle, state: State<AppState>, instance_id: String
     }
 }
 
-#[tauri::command]
-fn complete_food_eat(
-    app: AppHandle,
-    state: State<AppState>,
-    instance_id: String,
+fn finalize_food_eat(
+    app: &AppHandle,
+    state: &AppState,
+    instance_id: &str,
 ) -> Result<PetCareState, String> {
     let taken = state
         .desktop_toy
         .lock()
         .ok()
         .and_then(|mut guard| guard.take());
-    hide_toy_window_and_mark_idle(&app, Some(&state));
+    hide_toy_window_and_mark_idle(app, Some(state));
     let snack = taken
         .as_ref()
         .and_then(|t| t.snack_kind)
         .unwrap_or(SnackKind::Fish);
     if let Some(t) = taken {
-        emit_toy_state(&app, &t.to_event(false));
+        emit_toy_state(app, &t.to_event(false));
     }
 
     let now = models::now_unix_secs();
@@ -1637,41 +1720,48 @@ fn complete_food_eat(
             .config
             .write()
             .map_err(|_| "Config lock poisoned".to_string())?;
-        let care = cfg.pet_care.entry(instance_id.clone()).or_default();
+        let care = cfg.pet_care.entry(instance_id.to_string()).or_default();
         let reaction = care.feed(snack, now);
         let snap = care.clone();
         config::save_config(&state.data_dir, &cfg)?;
         (snap, reaction, cfg.clone())
     };
     let _ = app.emit("config-updated", &updated_cfg);
-    emit_celebrate_status(&app, &state, &instance_id, reaction.to_string(), Some("done"));
+    emit_celebrate_status(app, state, instance_id, reaction.to_string(), Some("done"));
     Ok(care_snapshot)
 }
 
 #[tauri::command]
-fn complete_toy_fetch(
+fn complete_food_eat(
     app: AppHandle,
     state: State<AppState>,
     instance_id: String,
 ) -> Result<PetCareState, String> {
+    finalize_food_eat(&app, &state, &instance_id)
+}
+
+fn finalize_toy_fetch_to_ready(
+    app: &AppHandle,
+    state: &AppState,
+    instance_id: &str,
+) -> Result<PetCareState, String> {
     // Drop the toy right beside the pet in interactive `Ready` mode for 7 seconds so the user
     // can immediately click-throw or grab-and-fling it again without reopening any menu!
+    let sprite_rect = live_sprite_rect(state, instance_id);
     let ready_event = if let Ok(mut guard) = state.desktop_toy.lock() {
         if let Some(toy) = guard.as_mut() {
-            let pet_label = window_label_for_slot(&instance_id);
+            let pet_label = window_label_for_slot(instance_id);
             if let Some(pet_win) = app.get_webview_window(&pet_label) {
                 if let Some((px, _)) = nonblocking_window_pos(&*state.os_adapter, &pet_win) {
-                    let drop_side = if px as f64 > (toy.min_x + toy.max_x) * 0.5 {
-                        -64.0 * toy.dpr
+                    let sprite_center =
+                        px as f64 + (sprite_rect.x + sprite_rect.width * 0.5) * toy.dpr;
+                    let drop_offset = (sprite_rect.width * 0.5 + 34.0) * toy.dpr;
+                    let drop_side = if sprite_center > (toy.min_x + toy.max_x) * 0.5 {
+                        -drop_offset
                     } else {
-                        64.0 * toy.dpr
+                        drop_offset
                     };
-                    let drop_x = safety::safe_clamp(
-                        px as f64 + 160.0 * toy.dpr + drop_side,
-                        toy.min_x,
-                        toy.max_x,
-                    );
-                    toy.x = drop_x;
+                    toy.x = safety::safe_clamp(sprite_center + drop_side, toy.min_x, toy.max_x);
                     toy.y = toy.floor_y;
                     toy.home_x = px as f64;
                 }
@@ -1680,6 +1770,8 @@ fn complete_toy_fetch(
             toy.vx = 0.0;
             toy.vy = 0.0;
             toy.bounces = 0;
+            toy.return_started_at = None;
+            toy.eating_until = None;
             toy.ready_until = Some(Instant::now() + Duration::from_secs(7));
             let toy_half = (TOY_WINDOW_LOGICAL_SIZE * 0.5) * toy.dpr;
             if let Some(toy_win) = app.get_webview_window("toy") {
@@ -1699,7 +1791,7 @@ fn complete_toy_fetch(
     };
 
     if let Some(ev) = ready_event {
-        emit_toy_state(&app, &ev);
+        emit_toy_state(app, &ev);
     }
 
     let now = models::now_unix_secs();
@@ -1708,7 +1800,7 @@ fn complete_toy_fetch(
             .config
             .write()
             .map_err(|_| "Config lock poisoned".to_string())?;
-        let care = cfg.pet_care.entry(instance_id.clone()).or_default();
+        let care = cfg.pet_care.entry(instance_id.to_string()).or_default();
         care.complete_fetch(now);
         let snap = care.clone();
         config::save_config(&state.data_dir, &cfg)?;
@@ -1716,13 +1808,22 @@ fn complete_toy_fetch(
     };
     let _ = app.emit("config-updated", &updated_cfg);
     emit_celebrate_status(
-        &app,
-        &state,
-        &instance_id,
+        app,
+        state,
+        instance_id,
         "Caught it! Grab & fling it again!".to_string(),
         Some("done"),
     );
     Ok(care_snapshot)
+}
+
+#[tauri::command]
+fn complete_toy_fetch(
+    app: AppHandle,
+    state: State<AppState>,
+    instance_id: String,
+) -> Result<PetCareState, String> {
+    finalize_toy_fetch_to_ready(&app, &state, &instance_id)
 }
 
 fn finish_toy_grab(app: &AppHandle, state: &AppState) {
@@ -1745,14 +1846,10 @@ fn finish_toy_grab(app: &AppHandle, state: &AppState) {
                 toy.dpr = dpr;
                 let speed = toy.vx.hypot(toy.vy);
                 if toy.grab_moved && speed > 150.0 * dpr {
-                    // Launch with the user's exact fling momentum (with gentle arc lift if thrown flat)
-                    let max_v = 1350.0 * dpr;
-                    toy.vx = safety::safe_clamp(toy.vx, -max_v, max_v);
-                    toy.vy = safety::safe_clamp(
-                        toy.vy.min(-260.0 * dpr),
-                        -1050.0 * dpr,
-                        -260.0 * dpr,
-                    );
+                    // Launch with the user's real fling momentum (preserves downward bounces!)
+                    let (vx, vy) = physics::compute_toy_release_velocity(toy.vx, toy.vy, dpr);
+                    toy.vx = vx;
+                    toy.vy = vy;
                 } else {
                     // Simple click on the ready toy -> lively automatic throw across the desktop!
                     let mid_x = (toy.min_x + toy.max_x) * 0.5;
@@ -1766,6 +1863,8 @@ fn finish_toy_grab(app: &AppHandle, state: &AppState) {
                 toy.spawned_at = Instant::now();
                 toy.last_tick_at = Instant::now();
                 toy.ready_until = None;
+                toy.return_started_at = None;
+                toy.eating_until = None;
                 toy.grab_moved = false;
                 toy.toy_last_ignore = Some(true);
                 if let Some(toy_win) = app.get_webview_window("toy") {
@@ -2076,10 +2175,20 @@ fn spawn_background_loops(
                         // Play chime once (on the first matching pet) so multiple pets don't echo audio
                         entry.play_chime = i == 0 && cfg.sanity.sound_enabled && eval.chime_kind.is_some();
                         entry.chime_kind = eval.chime_kind.clone();
+                        let hold_secs = match payload.event {
+                            WebhookEventKind::Thinking => 90,
+                            WebhookEventKind::NeedsApproval => 120,
+                            WebhookEventKind::Error => 12,
+                            WebhookEventKind::Done | WebhookEventKind::Custom => 8,
+                        };
                         let snapshot = entry.clone();
                         if slot.instance_id == "primary" {
                             rt.status = snapshot.clone();
                         }
+                        rt.reaction_until.insert(
+                            slot.instance_id.clone(),
+                            Instant::now() + Duration::from_secs(hold_secs),
+                        );
                         emit_status(&app_hook, &snapshot);
                     }
                 }
@@ -2327,8 +2436,10 @@ fn spawn_background_loops(
 
             // (b) Desktop Toy & Food Physics (60Hz only while active)
             let mut expired_toy: Option<DesktopToyEvent> = None;
-            let mut toy_emit: Option<DesktopToyEvent> = None;
+            let mut toy_emit_visual: Option<DesktopToyEvent> = None;
+            let mut toy_emit_owner: Option<DesktopToyEvent> = None;
             let mut release_grabbed_toy = false;
+            let mut finish_eating_owner: Option<String> = None;
             if let Ok(mut guard) = state.desktop_toy.lock() {
                 if let Some(toy) = guard.as_mut() {
                     let ready_expired = toy.phase == ToyPhase::Ready
@@ -2440,13 +2551,16 @@ fn spawn_background_loops(
                                     if let Some((px, py)) =
                                         nonblocking_window_pos(&*state.os_adapter, &pet_win)
                                     {
+                                        let sprite_rect =
+                                            live_sprite_rect(&state, &toy.owner_instance_id);
                                         let facing_left = toy.home_x < px as f64;
-                                        let mouth_x = if facing_left {
-                                            px as f64 + 124.0 * dpr
-                                        } else {
-                                            px as f64 + 196.0 * dpr
-                                        };
-                                        let mouth_y = py as f64 + 278.0 * dpr;
+                                        let (mouth_x, mouth_y) = physics::compute_mouth_position(
+                                            px as f64,
+                                            py as f64,
+                                            sprite_rect,
+                                            facing_left,
+                                            dpr,
+                                        );
                                         if (mouth_x - toy.x).abs() > 0.5
                                             || (mouth_y - toy.y).abs() > 0.5
                                         {
@@ -2468,7 +2582,9 @@ fn spawn_background_loops(
                                 }
                             }
                             ToyPhase::Eating => {
-                                // Stationary on floor while pet munches — zero window repositioning needed
+                                if toy.eating_until.is_some_and(|until| now >= until) {
+                                    finish_eating_owner = Some(toy.owner_instance_id.clone());
+                                }
                             }
                             ToyPhase::Ready => {
                                 // Only make the toy window interactive when cursor is right on the toy sprite
@@ -2477,7 +2593,7 @@ fn spawn_background_loops(
                                         nonblocking_cursor_pos(&*state.os_adapter, &toy_win)
                                     {
                                         let dist = (cx - toy.x).hypot(cy - toy.y);
-                                        let want_ignore = dist > 34.0 * dpr;
+                                        let want_ignore = dist > 38.0 * dpr;
                                         if toy.toy_last_ignore != Some(want_ignore)
                                             && toy_win.set_ignore_cursor_events(want_ignore).is_ok()
                                         {
@@ -2529,21 +2645,356 @@ fn spawn_background_loops(
                             toy.phase,
                             ToyPhase::Flying | ToyPhase::Carried | ToyPhase::Grabbed
                         );
-                        if settled_just_now
-                            || (is_active_motion && toy.emit_counter.is_multiple_of(3))
-                        {
-                            toy_emit = Some(toy.to_event(true));
+                        if settled_just_now {
+                            let ev = toy.to_event(true);
+                            toy_emit_visual = Some(ev.clone());
+                            toy_emit_owner = Some(ev);
+                        } else if is_active_motion {
+                            // 60Hz spin updates directly to the lightweight toy window; owner gets sparse updates
+                            let ev = toy.to_event(true);
+                            toy_emit_visual = Some(ev.clone());
+                            if toy.emit_counter.is_multiple_of(3) {
+                                toy_emit_owner = Some(ev);
+                            }
                         }
                     }
                 }
             }
             if release_grabbed_toy {
                 finish_toy_grab(&app_hit, &state);
+            } else if let Some(owner_id) = finish_eating_owner {
+                let _ = finalize_food_eat(&app_hit, &state, &owner_id);
+                emit_pet_motion_state(
+                    &app_hit,
+                    &PetMotionStateEvent {
+                        instance_id: owner_id,
+                        walking: false,
+                        facing_left: false,
+                        falling: false,
+                        landed: false,
+                        chasing: false,
+                        eating: false,
+                        burst_text: Some("Yum! 💖".to_string()),
+                        squish: true,
+                    },
+                );
             } else if let Some(exp) = expired_toy {
                 hide_toy_window_and_mark_idle(&app_hit, Some(&state));
                 emit_toy_state(&app_hit, &exp);
-            } else if let Some(ev) = toy_emit {
-                emit_toy_state(&app_hit, &ev);
+            } else {
+                if let Some(ev) = toy_emit_visual {
+                    let _ = app_hit.emit_to("toy", "toy-state", &ev);
+                }
+                if let Some(ev) = toy_emit_owner {
+                    let owner_label = window_label_for_slot(&ev.owner_instance_id);
+                    let _ = app_hit.emit_to(&owner_label, "toy-state", &ev);
+                }
+            }
+
+            // (e) Native Rust 60Hz Pet Gravity, Toss Bounce, Autonomous Roaming & Atomic Toy Fetch
+            let cfg_snap = state
+                .config
+                .read()
+                .map(|c| (c.gravity_enabled, c.roaming_enabled))
+                .unwrap_or((true, true));
+            let toy_snapshot = state
+                .desktop_toy
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+
+            let mut motion_emits: Vec<PetMotionStateEvent> = Vec::new();
+            let mut toy_catch_transition: Option<(String, DesktopPropMode, bool)> = None;
+            let mut fetch_complete_owner: Option<String> = None;
+
+            for (label, win) in app_hit.webview_windows() {
+                if label != "overlay" && !label.starts_with("overlay-") {
+                    continue;
+                }
+                if dragged_label.as_deref() == Some(label.as_str()) {
+                    continue;
+                }
+                let Some((wx, wy, ww, wh)) = nonblocking_window_rect(&*state.os_adapter, &win)
+                else {
+                    continue;
+                };
+                let instance_id = if label == "overlay" {
+                    "primary"
+                } else {
+                    label.strip_prefix("overlay-").unwrap_or("primary")
+                };
+
+                let sprite_rect = live_sprite_rect(&state, instance_id);
+                let Some(wa) = monitor_work_area_for_point(
+                    &win,
+                    wx as f64 + ww as f64 * 0.5,
+                    wy as f64 + wh as f64 * 0.5,
+                    false,
+                ) else {
+                    continue;
+                };
+                let bounds = physics::compute_pet_bounds(wa, ww as f64, sprite_rect);
+                let dpr = bounds.scale_factor;
+
+                let ui_paused = state
+                    .pet_paused
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(instance_id).copied())
+                    .unwrap_or(false);
+                let state_paused = state
+                    .runtime
+                    .lock()
+                    .ok()
+                    .and_then(|rt| {
+                        rt.instance_statuses
+                            .get(instance_id)
+                            .map(|st| physics::is_state_pausing_roaming(st.dnd_active, st.state))
+                    })
+                    .unwrap_or(false);
+                let paused = ui_paused || state_paused;
+
+                let active_toy_for_pet = toy_snapshot
+                    .as_ref()
+                    .filter(|t| t.owner_instance_id == instance_id);
+                let chasing = active_toy_for_pet
+                    .is_some_and(|t| matches!(t.phase, ToyPhase::Flying | ToyPhase::Settled | ToyPhase::Carried));
+                let eating = active_toy_for_pet.is_some_and(|t| t.phase == ToyPhase::Eating);
+
+                let half_sprite_center_x =
+                    (sprite_rect.x + sprite_rect.width * 0.5) * dpr;
+                let chase_target = active_toy_for_pet.and_then(|t| match t.phase {
+                    ToyPhase::Flying | ToyPhase::Settled => Some(physics::ChaseTarget {
+                        target_x: t.x - half_sprite_center_x,
+                        speed_multiplier: if t.mode == DesktopPropMode::Food {
+                            2.8
+                        } else {
+                            3.6
+                        },
+                        stop_tolerance_logical: if t.mode == DesktopPropMode::Food {
+                            28.0
+                        } else {
+                            22.0
+                        },
+                    }),
+                    ToyPhase::Carried => Some(physics::ChaseTarget {
+                        target_x: t.home_x,
+                        speed_multiplier: 2.7,
+                        stop_tolerance_logical: 20.0,
+                    }),
+                    _ => None,
+                });
+
+                let now = Instant::now();
+                let mut set_pos_to: Option<(i32, i32)> = None;
+                let mut arrived_chase = false;
+                let mut next_body_x = wx as f64;
+
+                if let Ok(mut bodies) = state.pet_bodies.lock() {
+                    let entry = bodies.entry(instance_id.to_string()).or_insert_with(|| {
+                        let grounded = (wy as f64) >= bounds.floor_y - 2.0;
+                        PetBodyRuntime {
+                            body: physics::PetPhysicsBody::new(
+                                wx as f64,
+                                wy as f64,
+                                grounded,
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_nanos() as u64)
+                                    .unwrap_or(0x9e37_79b9_7f4a_7c15),
+                            ),
+                            last_tick_at: now,
+                            last_walking: false,
+                            last_facing_left: false,
+                            last_falling: false,
+                            last_chasing: false,
+                            last_eating: false,
+                        }
+                    });
+
+                    // Sync if OS moved window externally while supposedly grounded
+                    if entry.body.grounded
+                        && !chasing
+                        && ((entry.body.x - wx as f64).abs() > 8.0
+                            || (entry.body.y - wy as f64).abs() > 8.0)
+                    {
+                        entry.body.x = wx as f64;
+                        entry.body.y = wy as f64;
+                        entry.body.grounded = (wy as f64) >= bounds.floor_y - 2.0;
+                    }
+
+                    let fast = physics::needs_fast_tick(
+                        &entry.body,
+                        bounds,
+                        cfg_snap.0,
+                        chasing,
+                    );
+                    if !fast && !tick_count.is_multiple_of(2) {
+                        continue;
+                    }
+                    let dt = safety::safe_clamp(
+                        now.duration_since(entry.last_tick_at).as_secs_f64(),
+                        0.004,
+                        0.08,
+                    );
+                    entry.last_tick_at = now;
+
+                    let step = physics::step_pet_body(
+                        &mut entry.body,
+                        bounds,
+                        physics::PetPhysicsOptions {
+                            gravity_enabled: cfg_snap.0,
+                            roaming_enabled: cfg_snap.1,
+                            paused: paused || eating,
+                            chase_target,
+                        },
+                        dt,
+                    );
+                    arrived_chase = step.arrived_at_chase_target;
+                    next_body_x = entry.body.x;
+
+                    if step.moved {
+                        set_pos_to = Some((
+                            entry.body.x.round() as i32,
+                            entry.body.y.round() as i32,
+                        ));
+                    }
+
+                    let changed = step.walking != entry.last_walking
+                        || entry.body.facing_left != entry.last_facing_left
+                        || step.falling != entry.last_falling
+                        || chasing != entry.last_chasing
+                        || eating != entry.last_eating
+                        || step.landed;
+
+                    if changed {
+                        entry.last_walking = step.walking;
+                        entry.last_facing_left = entry.body.facing_left;
+                        entry.last_falling = step.falling;
+                        entry.last_chasing = chasing;
+                        entry.last_eating = eating;
+                        motion_emits.push(PetMotionStateEvent {
+                            instance_id: instance_id.to_string(),
+                            walking: step.walking,
+                            facing_left: entry.body.facing_left,
+                            falling: step.falling,
+                            landed: step.landed,
+                            chasing,
+                            eating,
+                            burst_text: None,
+                            squish: false,
+                        });
+                    }
+                }
+
+                if let Some((tx, ty)) = set_pos_to {
+                    let _ = win.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(tx, ty),
+                    ));
+                }
+
+                if let Some(t) = active_toy_for_pet {
+                    match t.phase {
+                        ToyPhase::Flying | ToyPhase::Settled => {
+                            let elapsed_ms = t.spawned_at.elapsed().as_millis() as u64;
+                            let can_catch = models::compute_prop_can_catch(
+                                t.mode,
+                                t.phase,
+                                elapsed_ms,
+                                t.bounces,
+                            );
+                            if can_catch {
+                                let pet_center_x = next_body_x + half_sprite_center_x;
+                                let reach = if t.mode == DesktopPropMode::Food {
+                                    56.0
+                                } else {
+                                    48.0
+                                } * dpr;
+                                let horiz_close =
+                                    arrived_chase || (pet_center_x - t.x).abs() <= reach;
+                                let vert_close = t.y >= t.floor_y - 90.0 * dpr;
+                                if horiz_close && vert_close {
+                                    toy_catch_transition = Some((
+                                        instance_id.to_string(),
+                                        t.mode,
+                                        t.x < pet_center_x,
+                                    ));
+                                }
+                            }
+                        }
+                        ToyPhase::Carried => {
+                            let timed_out = t
+                                .return_started_at
+                                .is_some_and(|s| now.duration_since(s) > Duration::from_secs(5));
+                            if arrived_chase || timed_out {
+                                fetch_complete_owner = Some(instance_id.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some((owner_id, mode, face_left)) = toy_catch_transition {
+                let emitted = if let Ok(mut guard) = state.desktop_toy.lock() {
+                    if let Some(toy) = guard.as_mut() {
+                        if toy.owner_instance_id == owner_id
+                            && matches!(toy.phase, ToyPhase::Flying | ToyPhase::Settled)
+                        {
+                            toy.vx = 0.0;
+                            toy.vy = 0.0;
+                            if mode == DesktopPropMode::Food {
+                                toy.phase = ToyPhase::Eating;
+                                toy.eating_until = Some(Instant::now() + Duration::from_millis(780));
+                            } else {
+                                toy.phase = ToyPhase::Carried;
+                                toy.return_started_at = Some(Instant::now());
+                            }
+                            Some(toy.to_event(true))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(ev) = emitted {
+                    emit_toy_state(&app_hit, &ev);
+                    if mode == DesktopPropMode::Food {
+                        motion_emits.push(PetMotionStateEvent {
+                            instance_id: owner_id,
+                            walking: false,
+                            facing_left: face_left,
+                            falling: false,
+                            landed: false,
+                            chasing: false,
+                            eating: true,
+                            burst_text: Some("Nom nom! ✨".to_string()),
+                            squish: false,
+                        });
+                    }
+                }
+            }
+
+            if let Some(owner_id) = fetch_complete_owner {
+                let _ = finalize_toy_fetch_to_ready(&app_hit, &state, &owner_id);
+                motion_emits.push(PetMotionStateEvent {
+                    instance_id: owner_id,
+                    walking: false,
+                    facing_left: false,
+                    falling: false,
+                    landed: false,
+                    chasing: false,
+                    eating: false,
+                    burst_text: Some("+18 Mood 💖 · Fling!".to_string()),
+                    squish: true,
+                });
+            }
+
+            for ev in motion_emits {
+                emit_pet_motion_state(&app_hit, &ev);
             }
 
             if tick_count.is_multiple_of(60) {
@@ -2575,7 +3026,7 @@ fn spawn_background_loops(
                 }
             }
 
-            // (d) Reaction expiry check (~500ms cadence): return finished Celebrate/Walk reactions to Coding/Idle
+            // (d) Reaction expiry check (~500ms cadence): return finished reactions to Coding/Idle
             if tick_count.is_multiple_of(30) {
                 let mut expired_updates: Vec<PetRuntimeStatus> = Vec::new();
                 if let Ok(mut rt) = state.runtime.lock() {
@@ -2595,7 +3046,14 @@ fn spawn_background_loops(
                         rt.reaction_until.remove(&id);
                         if let Some(entry) = rt.instance_statuses.get_mut(&id) {
                             if !entry.dnd_active
-                                && matches!(entry.state, PetState::Celebrate | PetState::Walk)
+                                && matches!(
+                                    entry.state,
+                                    PetState::Celebrate
+                                        | PetState::Walk
+                                        | PetState::Thinking
+                                        | PetState::Error
+                                        | PetState::Talk
+                                )
                             {
                                 entry.state = fallback_state;
                                 entry.play_chime = false;
@@ -2726,6 +3184,8 @@ pub fn run() {
         os_adapter,
         webhook_tx: hook_tx.clone(),
         overlay_hit_regions: RwLock::new(HashMap::new()),
+        pet_bodies: Mutex::new(HashMap::new()),
+        pet_paused: RwLock::new(HashMap::new()),
         active_drag: Mutex::new(None),
         desktop_toy: Mutex::new(None),
         toy_hidden_since: Mutex::new(None),
@@ -2852,6 +3312,7 @@ pub fn run() {
             reset_coding_streak,
             open_hub_window,
             set_overlay_hit_rects,
+            set_pet_motion_paused,
             begin_overlay_drag,
             end_overlay_drag,
             feed_pet,
